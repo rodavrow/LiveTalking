@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -371,6 +372,60 @@ class FailureTest(RecorderTestCase):
 
         with self.assertLogs(level="ERROR"):
             self.finished(rec)
+
+
+class FinalizeOrderTest(RecorderTestCase):
+    def test_sidecar_failure_fails_without_ever_being_ready(self):
+        rec = self.make_store().start("s1")
+        rec.push(frame(), [silence(), silence()])
+        states = []
+
+        def broken_write(path, data):
+            states.append(rec.state)
+            raise OSError("disk full")
+
+        with mock.patch.object(recorder, "_write_json", broken_write):
+            info = self.finished(rec)
+
+        self.assertEqual((states, info["state"]), (["finishing"], "failed"))
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_sidecar_is_written_before_the_file_appears(self):
+        rec = self.make_store().start("s1")
+        rec.push(frame(), [silence(), silence()])
+        file_there = []
+        real_write = recorder._write_json
+
+        def spying_write(path, data):
+            file_there.append(os.path.exists(rec.file_path))
+            real_write(path, data)
+
+        with mock.patch.object(recorder, "_write_json", spying_write):
+            self.finished(rec)
+
+        self.assertEqual(file_there, [False])
+
+    def test_delete_while_the_sidecar_is_written_is_refused(self):
+        store = self.make_store()
+        rec = store.start("s1")
+        rec.push(frame(), [silence(), silence()])
+        writing, release = threading.Event(), threading.Event()
+        real_write = recorder._write_json
+
+        def slow_write(path, data):
+            writing.set()
+            release.wait(5)
+            real_write(path, data)
+
+        with mock.patch.object(recorder, "_write_json", slow_write):
+            rec.finish()
+            self.assertTrue(writing.wait(5))
+            result = store.delete(rec.id)
+            release.set()
+            rec.wait(5)
+
+        self.assertEqual(result, "busy")
+        self.assertEqual(rec.info()["state"], "ready")
 
 
 class MaxLengthTest(RecorderTestCase):

@@ -75,7 +75,9 @@ def _nice_prefix() -> list[str]:
 
 def video_command(codec: str, path: str, width: int, height: int, fps: int) -> list[str]:
     if codec == "h264_nvenc":
-        codec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]
+        # constant quality: -cq only holds with VBR and no average-bitrate target
+        codec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23",
+                      "-b:v", "0"]
     else:
         codec_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]
     return [*_nice_prefix(), "ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -141,7 +143,10 @@ class FfmpegVideoEncoder:
     def close(self) -> None:
         try:
             if self._proc.stdin is not None:
-                self._proc.stdin.close()
+                try:
+                    self._proc.stdin.close()
+                except BrokenPipeError:
+                    pass  # ffmpeg already exited; its return code and log say why
             returncode = self._proc.wait(timeout=ENCODER_CLOSE_TIMEOUT_S)
         except subprocess.TimeoutExpired as e:
             self.abort()
@@ -401,10 +406,12 @@ class Recording:
         self._wav.close()
         part = self._path("part.mp4")
         self._codec.mux(self._path("video.mp4"), self._path("wav"), part)
+        # Sidecar first, file second, "ready" last: a crash in between never leaves an mp4
+        # without its sidecar (a restart would delete it), and DELETE stays refused until done.
+        _write_json(self._path("json"), dict(self.info(), state="ready"))
         os.replace(part, self.file_path)
         with self._lock:
             self._state = "ready"
-        _write_json(self._path("json"), self.info())
         self._remove_files(keep=("mp4", "json"))
         logger.info("recording %s ready: %s", self.id, self.file_path)
 
