@@ -11,6 +11,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NUMBA_CACHE_DIR=/tmp/numba_cache \
     HOME=/tmp
 
+# The recorder's NVENC encoder needs the GPU's video engine, not only compute.
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-venv python3-dev build-essential pkg-config \
         ffmpeg libglib2.0-0 libgl1 curl ca-certificates \
