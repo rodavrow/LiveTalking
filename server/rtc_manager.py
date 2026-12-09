@@ -6,7 +6,7 @@ import json
 import asyncio
 import random
 import copy
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
 import queue
 
 from aiohttp import web
@@ -38,6 +38,33 @@ class RTCManager:
         """
         self.opt = opt
         self.pcs: set = set()
+        self._pc_by_session: Dict[str, RTCPeerConnection] = {}  # viewer sessions only
+
+    def register(self, sessionid: str, pc) -> None:
+        """Remember the peer connection that views a session, so close_session can end it."""
+        self.pcs.add(pc)
+        self._pc_by_session[sessionid] = pc
+
+    async def peer_connection_ended(self, sessionid: str, pc) -> None:
+        """The viewer's peer connection is over: close it and remove its session."""
+        if self._pc_by_session.get(sessionid) is pc:
+            del self._pc_by_session[sessionid]
+        self.pcs.discard(pc)
+        await pc.close()
+        session_manager.remove_session(sessionid)
+
+    async def close_session(self, sessionid: str) -> Literal["closed", "unknown", "not_webrtc"]:
+        """End a viewer session now instead of waiting for its peer connection to time out.
+
+        Sessions with no viewer peer connection (session '0' of the rtmp/virtualcam
+        transports, rtcpush) are left alone: closing them would stop that output.
+        """
+        pc = self._pc_by_session.get(sessionid)
+        if pc is None:
+            return "not_webrtc" if sessionid in session_manager.sessions else "unknown"
+        logger.info("Closing session %s on request", sessionid)
+        await self.peer_connection_ended(sessionid, pc)
+        return "closed"
 
     async def _create_pc_and_answer(self, avatar_session, sessionid, offer):
         """创建 PeerConnection、添加轨道、SDP 交换，返回已完成 answer 的 pc"""
@@ -46,15 +73,13 @@ class RTCManager:
         pc = RTCPeerConnection(
             configuration=RTCConfiguration(iceServers=ice_servers)
         )
-        self.pcs.add(pc)
+        self.register(sessionid, pc)
 
         @pc.on("connectionstatechange")
         async def on_connectionstatechange():
             logger.info("Connection state is %s", pc.connectionState)
             if pc.connectionState in ("failed", "closed"):
-                await pc.close()
-                self.pcs.discard(pc)
-                session_manager.remove_session(sessionid)
+                await self.peer_connection_ended(sessionid, pc)
 
         # 添加发送轨道
         from server.webrtc import HumanPlayer

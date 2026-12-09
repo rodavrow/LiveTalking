@@ -111,6 +111,22 @@ async def interrupt_talk(request):
         return json_error(str(e))
 
 
+async def close_session(request):
+    """End a viewer session now, instead of waiting until its peer connection times out."""
+    try:
+        params = await request.json()
+        sessionid = str(params.get('sessionid', ''))
+        if not sessionid:
+            return json_error("sessionid is required")
+        result = await request.app["rtc_manager"].close_session(sessionid)
+        if result == "not_webrtc":
+            return json_error("session has no WebRTC viewer; it cannot be closed")
+        return json_ok(data={"closed": result == "closed"})
+    except Exception as e:
+        logger.exception('close_session exception:')
+        return json_error(str(e))
+
+
 async def humanaudio(request):
     """上传音频文件"""
     try:
@@ -276,6 +292,7 @@ def setup_routes(app):
     app.router.add_post("/set_audiotype", set_audiotype)
     app.router.add_post("/record", record)
     app.router.add_post("/interrupt_talk", interrupt_talk)
+    app.router.add_post("/close_session", close_session)
     app.router.add_post("/is_speaking", is_speaking)
     app.router.add_get("/api/admin/config", admin_config)
     app.router.add_get("/api/admin/sessions", admin_sessions)

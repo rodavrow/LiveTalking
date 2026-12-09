@@ -340,3 +340,30 @@ negotiate();   // 之后照常 POST /offer
 **生命周期**: data channel 关闭时，服务端会取消推送协程并从消息队列列表中移除，不会泄漏。多个通道互不影响。
 
 `web/index.html` 与 `web/index-en.html` 已内置该逻辑，连接成功后即可在页面「字幕 (DataChannel)」区域滚动显示字幕。
+---
+
+## 12. 关闭会话 (/close_session)
+
+End a viewer session at once. Without this call a session is only removed when the server notices its WebRTC peer connection has failed or closed, which can take 15–30 s; until then it keeps rendering and counts against `--max_session`.
+
+```
+POST /close_session
+```
+
+**Content-Type**: `application/json`
+
+| 参数 | 必填 | 类型 | 说明 |
+|------|------|------|------|
+| `sessionid` | 是 | string | Session to close, as returned by `/offer` or `/whep` |
+
+**响应**:
+
+```json
+{ "code": 0, "msg": "ok", "data": { "closed": true } }
+```
+
+`data.closed` is `true` when the session was open and is now closed, and `false` when there was no such session (already closed, or never existed). Both are a success, so a client can call it again safely.
+
+Errors (`code` -1): `sessionid is required`; `session has no WebRTC viewer; it cannot be closed` (session `0` of the rtmp/virtualcam transports and rtcpush sessions, whose output would stop).
+
+The session's peer connection is closed, so the viewer sees its stream end.
