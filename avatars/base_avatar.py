@@ -24,7 +24,6 @@ from functools import cached_property
 from numpy.typing import NDArray
 import torch
 import numpy as np
-import subprocess
 import os
 import time
 import cv2
@@ -73,10 +72,7 @@ class BaseAvatar:
         self.sessionid = self.opt.sessionid
 
         self.speaking = False
-        self.recording = False
-        self._record_video_pipe = None
-        self._record_audio_pipe = None
-        self.width = self.height = 0
+        self._recording = None  # utils.recorder.Recording while this session records
 
         self.custom_audiotype = 0 # 0: normal, 1: sinlence, >1: custom audio
         self.custom_img_cycle = {}
@@ -244,69 +240,24 @@ class BaseAvatar:
                     # a broken hook must not stop the audio track that called notify()
                     logger.exception('event hook failed for %s', eventpoint)
 
-    def start_recording(self):
-        if self.recording:
-            return
-        command = ['ffmpeg',
-                    '-y', '-an',
-                    '-f', 'rawvideo',
-                    '-vcodec','rawvideo',
-                    '-pix_fmt', 'bgr24',
-                    '-s', "{}x{}".format(self.width, self.height),
-                    '-r', str(25),
-                    '-i', '-',
-                    '-pix_fmt', 'yuv420p', 
-                    '-vcodec', "h264",
-                    f'temp{self.opt.sessionid}.mp4']
-        self._record_video_pipe = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE)
+    def attach_recording(self, recording) -> None:
+        """Start handing every output frame to this recording (see utils.recorder)."""
+        self._recording = recording
 
-        acommand = ['ffmpeg',
-                    '-y', '-vn',
-                    '-f', 's16le',
-                    '-ac', '1',
-                    '-ar', '16000',
-                    '-i', '-',
-                    '-acodec', 'aac',
-                    f'temp{self.opt.sessionid}.aac']
-        self._record_audio_pipe = subprocess.Popen(acommand, shell=False, stdin=subprocess.PIPE)
+    def detach_recording(self):
+        recording, self._recording = self._recording, None
+        return recording
 
-        self.recording = True
-    
-    def record_video_data(self, image):
-        if self.width == 0:
-            self.height, self.width, _ = image.shape
-        if self.recording:
-            self._record_video_pipe.stdin.write(image.tobytes()) #tostring()
+    def active_recording(self):
+        """The attached recording while it still records; None once it ended by itself."""
+        recording = self._recording
+        if recording is not None and recording.state == "recording":
+            return recording
+        return None
 
-    def record_audio_data(self, frame):
-        if self.recording:
-            self._record_audio_pipe.stdin.write(frame.tobytes())
-		
-    def stop_recording(self):
-        if not self.recording:
-            return
-        self.recording = False 
-        self._record_video_pipe.stdin.close()
-        self._record_video_pipe.wait()
-        self._record_audio_pipe.stdin.close()
-        self._record_audio_pipe.wait()
-        
-        record_path = os.path.join('data', 'record')
-        os.makedirs(record_path, exist_ok=True)
-        output_file = os.path.join(record_path, f"{self.opt.sessionid}.mp4")
-        
-        temp_aac = f"temp{self.opt.sessionid}.aac"
-        temp_mp4 = f"temp{self.opt.sessionid}.mp4"
-        
-        cmd_combine_audio = f"ffmpeg -y -i {temp_aac} -i {temp_mp4} -c:v copy -c:a copy {output_file}"
-        os.system(cmd_combine_audio)
-        
-        # 删除临时文件
-        try:
-            os.remove(temp_aac)
-            os.remove(temp_mp4)
-        except Exception as e:
-            logger.error(f"Error removing temp files: {e}")
+    @property
+    def recording(self) -> bool:
+        return self.active_recording() is not None
 
     # def mirror_index(self, size, index):
     #     turn = index // size
@@ -518,20 +469,28 @@ class BaseAvatar:
             
             # 使用统一输出接口推送视频帧
             self.output.push_video_frame(combine_frame)
-            self.record_video_data(combine_frame)
 
+            recording = self._recording
+            recorded_audio = []
             for audio_frame in audio_frames:
                 #frame,type,eventpoint = audio_frame
                 frame = (audio_frame.data * 32767).astype(np.int16)
 
                 # 使用统一输出接口推送音频帧
                 self.output.push_audio_frame(frame, audio_frame.userdata)
-                self.record_audio_data(frame)
+                if recording is not None:
+                    recorded_audio.append((frame, audio_frame.userdata, audio_frame.type == 0))
+            if recording is not None:
+                # never blocks: a recorder that falls behind drops frames instead
+                recording.push(combine_frame, recorded_audio)
                 
             # if self.opt.transport == 'virtualcam' and hasattr(self.output, '_cam') and self.output._cam:
             #     self.output._cam.sleep_until_next_frame()
 
         self.output.stop()
+        recording = self.detach_recording()
+        if recording is not None:
+            recording.finish()  # the session is closing: finish its file in the background
         logger.info('baseavatar process_frames thread stop') 
 
     def render(self,quit_event):

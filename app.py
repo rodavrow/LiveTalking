@@ -123,18 +123,20 @@ async def whep(request):
 
 async def on_shutdown(app):
     await rtc_manager.shutdown()
+    # finish recordings still open, so their files are not lost
+    await asyncio.get_running_loop().run_in_executor(
+        None, app["recordings"].finish_all, RECORDINGS_SHUTDOWN_WAIT_S)
 
-async def download_record(request):
-    sessionid = request.match_info.get('sessionid')
-    if not sessionid:
-        return web.Response(status=400, text="sessionid is required")
-    
-    record_file = os.path.join('data', 'record', f"{sessionid}.mp4")
-    
-    if os.path.exists(record_file):
-        return web.FileResponse(record_file)
-    else:
-        return web.Response(status=404, text="Record not found")
+RECORDINGS_SHUTDOWN_WAIT_S = 30
+
+
+def make_recording_store(opt):
+    from utils.recorder import FfmpegCodec, RecordingStore
+    codec = FfmpegCodec(opt.record_encoder)
+    codec.warm_up()
+    return RecordingStore(os.path.join(getattr(opt, 'data_path', './data'), 'record'), codec,
+                          fps=opt.fps, max_seconds=opt.record_max_minutes * 60,
+                          keep_days=opt.record_keep_days)
 
 
 def main():
@@ -198,10 +200,10 @@ def main():
     appasync["llm_response"] = llm_response
     appasync["opt"] = opt
     appasync["rtc_manager"] = rtc_manager
+    appasync["recordings"] = make_recording_store(opt)
 
     appasync.on_shutdown.append(on_shutdown)
     appasync.router.add_post("/offer", offer)
-    appasync.router.add_get("/record/{sessionid}", download_record)
 
     # 注册 server/routes.py 中的通用 API 路由
     setup_routes(appasync)

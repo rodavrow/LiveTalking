@@ -323,7 +323,7 @@ class ProcessFramesTestCase(unittest.TestCase):
         avatar.custom_index = {}
         avatar.custom_img_cycle = {}
         avatar.width = avatar.height = 0
-        avatar.recording = False
+        avatar._recording = None
         avatar.speaking = False
         avatar.pasted = []
         avatar.output = FakeOutput()
