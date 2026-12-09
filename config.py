@@ -123,6 +123,13 @@ def parse_args():
     parser.add_argument('--push_url', type=str,
                         default='http://localhost:1985/rtc/v1/whip/?app=live&stream=livestream')
     parser.add_argument('--max_session', type=int, default=5)
+    parser.add_argument('--record_encoder', type=str, default='auto',
+                        choices=['auto', 'nvenc', 'x264'],
+                        help="recording video encoder: auto = NVENC when it works, else libx264")
+    parser.add_argument('--record_max_minutes', type=float, default=60,
+                        help="a recording finishes itself after this long")
+    parser.add_argument('--record_keep_days', type=float, default=7,
+                        help="finished recordings older than this are removed (0 = keep)")
     parser.add_argument('--listenport', type=int, default=8010,
                         help="web listen port")
 

@@ -2,7 +2,7 @@
 
 基础路径：`http://<host>:<listenport>`
 
-除 WebRTC 信令（`/offer`、`/whep`）和文件下载（`/record/{sessionid}`）外，接口统一返回格式：
+除 WebRTC 信令（`/offer`、`/whep`）和文件下载（`/record/{sessionid}`、`/recordings/{recording_id}/file`）外，接口统一返回格式：
 
 ```json
 { "code": 0, "msg": "ok", "data": {} }
@@ -147,6 +147,7 @@ POST /humanaudio
 | `sessionid` | 是 | string | 会话 ID |
 | `file` | 是 | file | 音频文件 |
 | `emotion` | 否 | string | 本次播报的表情，见 [第 12 节](#12-设置表情-set_emotion)；缺省时使用待生效的 `/set_emotion` |
+| `reply_id` | 否 | string | 1–64 chars of `A-Z a-z 0-9 _ . : -`. Carried on this reply's start/end events and in recording cues (§7) |
 
 **响应**:
 
@@ -200,7 +201,7 @@ POST /is_speaking
 
 ## 7. 录制控制
 
-控制服务器端的渲染录制。
+Record what a session outputs (picture and sound, idle and listening frames included) to an MP4: H.264 video plus AAC audio, at the avatar's frame size (cropped to even width and height). The encoder runs as a separate, lower-priority ffmpeg process. When it falls behind, the recorder drops frames rather than slow the live stream. A dropped frame is filled in by repeating the previous frame with silence, so the file keeps the output's timeline: N frames output make N / fps seconds of file.
 
 ```
 POST /record
@@ -209,27 +210,56 @@ POST /record
 | 参数 | 必填 | 类型 | 说明 |
 |------|------|------|------|
 | `sessionid` | 是 | string | 会话 ID |
-| `type` | 是 | string | `start_record`: 开始录制; `end_record`: 停止并合成 |
+| `type` | 是 | string | `start_record` or `end_record` |
 
 **响应**:
 
 ```json
-{ "code": 0, "msg": "ok" }
+{ "code": 0, "msg": "ok", "data": { "recording_id": "3f2a…(32 hex)" } }
 ```
+
+- `start_record` on a session that is already recording returns that recording's id.
+- `end_record` returns at once. The file is then finished in the background (state `finishing`, then `ready`).
+- A session that closes while recording finishes its recording the same way.
+- A recording finishes itself after `--record_max_minutes` (default 60).
+- Errors (`code` -1): `session not found`; `session is not recording` (for `end_record`).
 
 ---
 
-## 8. 下载录像
+## 8. 录像查询、下载与删除
 
-下载录制完成的 MP4 文件。
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/recordings` | `data.recordings`: info of every recording, newest first |
+| GET | `/recordings/{recording_id}` | `data`: info of one recording |
+| GET | `/recordings/{recording_id}/file` | the MP4 (`video/mp4`); 409 until the state is `ready` |
+| DELETE | `/recordings/{recording_id}` | removes it; 409 while it is still `recording` or `finishing` |
+| GET | `/record/{sessionid}` | the session's latest `ready` MP4 (used by the web pages) |
 
+An unknown or malformed `recording_id` gives HTTP 404 with `{"code": -1, "msg": "recording not found"}`.
+
+**Info**:
+
+```json
+{
+  "id": "3f2a…", "sessionid": "…", "state": "ready",
+  "created": 1796900000.1, "started": 1796900000.3,
+  "seconds": 312.48, "width": 540, "height": 960, "dropped_frames": 0,
+  "cues": [ { "reply_id": "1a2b3c4d-7", "start": 4.2, "end": 9.96 } ]
+}
 ```
-GET /record/{sessionid}
-```
 
-**路径参数**: `sessionid` — 会话 ID
+| 字段 | 说明 |
+|------|------|
+| `state` | `recording`, `finishing`, `ready` or `failed` (then `error` says why) |
+| `started` | wall-clock epoch seconds when the first frame was recorded (the server's clock). Frames are rendered a little ahead of playback, so this can be early by up to about 0.2 s |
+| `seconds` | length of the file: frames output / fps |
+| `dropped_frames` | frames the recorder could not keep up with (filled in, see §7) |
+| `cues` | one per reply, in seconds of recording time. `reply_id` comes from `/stream_audio` or the `/humanaudio` `reply_id` field (`null` otherwise). `start` is the reply's first frame. `end` is its last frame of speech, also when the reply was interrupted |
 
-**响应**: MP4 文件流。若文件不存在返回 404。
+Files live in `data/record` as `<id>.mp4` and `<id>.json`, and survive a restart. Ready recordings older than `--record_keep_days` (default 7) are removed when a new recording starts.
+
+**Encoder**: `--record_encoder auto` (the default) uses NVENC (`h264_nvenc`) when ffmpeg can open it at startup, and libx264 `veryfast` otherwise. `nvenc` and `x264` force one of them. NVENC needs the container started with `NVIDIA_DRIVER_CAPABILITIES` including `video`. The image sets this; a compose file that overrides it must keep `video`.
 
 ---
 

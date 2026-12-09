@@ -11,6 +11,7 @@ from avatars.emotion import resolve_label
 from server import reply_stream
 from server.reply_stream import ReplyFeeder, reply_state_for, valid_reply_id
 from utils.logger import logger
+from utils.recorder import valid_recording_id
 
 
 # ─── 路由工具函数 ──────────────────────────────────────────────────────────
@@ -307,6 +308,12 @@ async def humanaudio(request):
         avatar_session = get_session(request, sessionid)
         if avatar_session is None:
             return json_error("session not found")
+        reply_id = form.get('reply_id')
+        if reply_id is not None:
+            # comes back in recording cues and the start/end events of this reply
+            if not valid_reply_id(str(reply_id)):
+                return json_error("reply_id must be 1-64 chars of A-Z a-z 0-9 _ . : -")
+            datainfo['reply_id'] = str(reply_id)
         if avatar_session.emotion is not None:
             emotion = form.get('emotion')
             datainfo['emotion'] = avatar_session.emotion.emotion_for_upload(
@@ -373,21 +380,102 @@ async def set_audiotype(request):
 
 
 async def record(request):
-    """录制控制"""
+    """Start or end recording a session; the file is finished in the background."""
     try:
         params = await request.json()
-        sessionid = params.get('sessionid', '')
+        sessionid = str(params.get('sessionid', ''))
         avatar_session = get_session(request, sessionid)
         if avatar_session is None:
             return json_error("session not found")
-        if params['type'] == 'start_record':
-            avatar_session.start_recording()
-        elif params['type'] == 'end_record':
-            avatar_session.stop_recording()
-        return json_ok()
+        kind = params.get('type')
+        if kind == 'start_record':
+            rec = avatar_session.active_recording()
+            if rec is None:
+                rec = request.app["recordings"].start(sessionid)
+                avatar_session.attach_recording(rec)
+            return json_ok({"recording_id": rec.id})
+        if kind == 'end_record':
+            rec = avatar_session.detach_recording()
+            if rec is None:
+                return json_error("session is not recording")
+            rec.finish()
+            return json_ok({"recording_id": rec.id})
+        return json_error("type must be start_record or end_record")
     except Exception as e:
         logger.exception('record exception:')
         return json_error(str(e))
+
+
+def _recording_not_found():
+    return web.json_response({"code": -1, "msg": "recording not found"}, status=404)
+
+
+def _find_recording(request):
+    recording_id = request.match_info.get('recording_id')
+    if not valid_recording_id(recording_id):
+        return None
+    return request.app["recordings"].get(recording_id)
+
+
+async def list_recordings(request):
+    """Every recording this server holds, newest first."""
+    store = request.app["recordings"]
+    return json_ok({"recordings": [rec.info() for rec in store.list()]})
+
+
+async def get_recording(request):
+    rec = _find_recording(request)
+    if rec is None:
+        return _recording_not_found()
+    return json_ok(rec.info())
+
+
+def _mp4_response(rec):
+    return web.FileResponse(rec.file_path, headers={
+        "Content-Type": "video/mp4",
+        "Content-Disposition": f'attachment; filename="{rec.id}.mp4"',
+    })
+
+
+async def get_recording_file(request):
+    rec = _find_recording(request)
+    if rec is None:
+        return _recording_not_found()
+    if rec.state != "ready":
+        return web.json_response(
+            {"code": -1, "msg": f"recording is {rec.state}, not ready"}, status=409)
+    return _mp4_response(rec)
+
+
+async def delete_recording(request):
+    recording_id = request.match_info.get('recording_id')
+    if not valid_recording_id(recording_id):
+        return _recording_not_found()
+    result = request.app["recordings"].delete(recording_id)
+    if result == "unknown":
+        return _recording_not_found()
+    if result == "busy":
+        return web.json_response(
+            {"code": -1, "msg": "recording is still being written; end it first"}, status=409)
+    return json_ok({"deleted": True})
+
+
+async def download_session_record(request):
+    """The web pages' download link: the session's latest finished recording."""
+    sessionid = request.match_info.get('sessionid', '')
+    rec = request.app["recordings"].latest_ready_for_session(sessionid)
+    if rec is None:
+        return web.Response(status=404, text="Record not found")
+    return _mp4_response(rec)
+
+
+def setup_recording_routes(app):
+    app.router.add_post("/record", record)
+    app.router.add_get("/record/{sessionid}", download_session_record)
+    app.router.add_get("/recordings", list_recordings)
+    app.router.add_get("/recordings/{recording_id}", get_recording)
+    app.router.add_get("/recordings/{recording_id}/file", get_recording_file)
+    app.router.add_delete("/recordings/{recording_id}", delete_recording)
 
 
 async def is_speaking(request):
@@ -507,7 +595,7 @@ def setup_routes(app):
     app.router.add_get("/stream_audio", stream_audio)
     app.router.add_post("/set_emotion", set_emotion)
     app.router.add_post("/set_audiotype", set_audiotype)
-    app.router.add_post("/record", record)
+    setup_recording_routes(app)
     app.router.add_post("/interrupt_talk", interrupt_talk)
     app.router.add_post("/close_session", close_session)
     app.router.add_post("/is_speaking", is_speaking)
