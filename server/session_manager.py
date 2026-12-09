@@ -65,7 +65,9 @@ class SessionManager:
             sessionid = _rand_session_id()
             
         # 检查是否达到最大会话数
-        active_count = sum(1 for s in self.sessions.values() if s is not None)
+        # Sessions still being built (None placeholders) count too: offers that arrive
+        # together would otherwise all pass while the first is still loading.
+        active_count = len(self.sessions)
         if active_count >= self.max_session:
             raise MaxSessionError(
                 f"Maximum session limit reached ({active_count}/{self.max_session})"
@@ -76,9 +78,14 @@ class SessionManager:
         self.sessions[sessionid] = None
 
         # 在线程池中构建 session（加载模型非常耗时）
-        avatar_session = await asyncio.get_event_loop().run_in_executor(
-            None, self.build_session_fn, sessionid, params
-        )
+        try:
+            avatar_session = await asyncio.get_event_loop().run_in_executor(
+                None, self.build_session_fn, sessionid, params
+            )
+        except BaseException:
+            # a failed build must not hold its slot for good
+            self.sessions.pop(sessionid, None)
+            raise
         self.sessions[sessionid] = avatar_session
         return sessionid
         
