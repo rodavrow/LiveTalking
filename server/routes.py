@@ -80,7 +80,7 @@ def _faces_or_none(raw, where: str):
         return None
 
 
-def _face_timeline(app, avatar_session, base, changes, sink, batch):
+def _face_timeline(app, avatar_session, base, changes, sink, batch, read_ahead=False):
     """A FaceTimeline for a reply, or None when face changes are off for it."""
     switch = app.get('face_switch')
     if switch is None or not switch.enabled or avatar_session.emotion is None:
@@ -90,7 +90,8 @@ def _face_timeline(app, avatar_session, base, changes, sink, batch):
                         len(changes))
         return None
     timeline = FaceTimeline(sink, base, avatar_session.emotion.face_label,
-                            break_s=app['opt'].emotion_faces_break_s, batch=batch)
+                            break_s=app['opt'].emotion_faces_break_s, batch=batch,
+                            read_ahead=read_ahead)
     for change in changes:
         timeline.add(change)
     return timeline
@@ -182,9 +183,10 @@ async def stream_audio(request):
             # after prepare, so a failed upgrade does not use up the pending emotion
             datainfo['emotion'], faces = avatar_session.emotion.upload_tags(
                 request.query.get('emotion'))
-            # made even with no pending faces: the reply's own may still come as messages
+            # made even with no pending faces: the reply's own may still come as messages,
+            # with the audio they belong to, so the newest 0.24 s waits for them (read_ahead)
             timeline = _face_timeline(request.app, avatar_session, datainfo['emotion'], faces,
-                                      feed_if_current, batch=False)
+                                      feed_if_current, batch=False, read_ahead=True)
         sink = timeline.put if timeline is not None else avatar_session.put_audio_frame
         feeder = ReplyFeeder(sink, datainfo, allowed=lambda: state.is_feeding(reply_id))
         if not closer.requested:  # an interrupt during the upgrade gets "cancelled" instead

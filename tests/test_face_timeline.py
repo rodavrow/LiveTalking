@@ -310,6 +310,48 @@ class StreamTimelineTests(unittest.TestCase):
         self.assertEqual(self.timeline.changes, 2)
 
 
+class ReadAheadTests(unittest.TestCase):
+    """A stream's newest FADE_S waits, for changes that come with the audio they belong to."""
+
+    def setUp(self):
+        self.sink = Collector()
+        self.timeline = FaceTimeline(self.sink, "happy", resolve, read_ahead=True)
+
+    def feed(self, *runs):
+        for frame, count in runs:
+            for _ in range(count):
+                self.timeline.put(frame, {})
+
+    def test_the_newest_lead_of_audio_waits(self):
+        self.feed((LOUD, 30))
+        self.assertEqual(len(self.sink.frames), 30 - LEAD)
+
+    def test_a_change_that_comes_with_its_audio_still_leads_into_the_audio_before(self):
+        # the pause before the sentence is in the previous chunk: 20-24 quiet, then frame 25
+        self.feed((LOUD, 20), (QUIET, 5))
+        self.timeline.add(FaceChange("sad", at_s=0.5))
+        self.feed((LOUD, 25))
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 20)
+
+    def test_without_read_ahead_that_audio_has_gone(self):
+        sink = Collector()
+        timeline = FaceTimeline(sink, "happy", resolve)
+        for frame in [LOUD] * 20 + [QUIET] * 5:
+            timeline.put(frame, {})
+        timeline.add(FaceChange("sad", at_s=0.5))
+        for _ in range(25):
+            timeline.put(LOUD, {})
+        self.assertEqual(sink.faces.index("sad"), 25)
+
+    def test_a_hold_and_the_end_send_what_waits(self):
+        self.feed((LOUD, 20))
+        self.timeline.hold(21)
+        self.assertEqual(len(self.sink.frames), 20)
+        self.feed((LOUD, 19))
+        self.timeline.put(LOUD, {"status": "end"})
+        self.assertEqual(len(self.sink.frames), 40)
+
+
 class BatchTimelineTests(unittest.TestCase):
     def setUp(self):
         self.sink = Collector()

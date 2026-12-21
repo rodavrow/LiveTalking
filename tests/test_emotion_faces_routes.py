@@ -277,12 +277,13 @@ class StreamFacesTests(StreamCase):
         ws = await self.open()
         await self.face(ws, emotion="sad", at_s=1.0)  # frames 38-49 wait for frame 50
         await ws.send_bytes(LOUD_FRAME * 45)
-        await self.wait_for(lambda: len(session.frames) == 38)
+        # the feeder keeps frame 44 back; read-ahead keeps the newest 12 of the 44 back
+        await self.wait_for(lambda: len(session.frames) == 32)
         await self.client.post("/interrupt_talk", data=json.dumps({"sessionid": "s1"}))
         msg = await ws.receive(timeout=2)
         self.assertEqual(msg.type, aiohttp.WSMsgType.TEXT)  # {"type": "cancelled"}
         await ws.close()
-        self.assertEqual(len(session.frames), 38)
+        self.assertEqual(len(session.frames), 32)
 
     async def test_a_bad_face_message_is_ignored_and_the_stream_goes_on(self):
         session = self.use_session(StreamSession())

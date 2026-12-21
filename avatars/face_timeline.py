@@ -190,7 +190,9 @@ class FaceTimeline:
     straight through, except that the frames within the lead of a pending change wait until
     its place has arrived, as do the last FADE_S of a quiet that may become the pause a
     change by sentence waits for (at most FADE_S, well within the stream's pre-buffer, then
-    all go at once); a change by share alone is
+    all go at once). read_ahead keeps the newest FADE_S of a stream back as well, so a change
+    that arrives with the audio it belongs to can still lead into the audio before it; holds
+    and the end send it. A change by share alone is
     dropped, as a stream's length is unknown. An upload (batch=True) is held whole until
     flush() or its 'end' frame; a change by share goes to the pause nearest that point of
     the clip (within SNAP_S), else to the point, and a pause the clip ends in is not counted.
@@ -199,13 +201,14 @@ class FaceTimeline:
 
     def __init__(self, sink: Sink, base: str, resolve: Resolve,
                  break_s: float = DEFAULT_BREAK_S, quiet_rms: float = QUIET_RMS,
-                 batch: bool = False) -> None:
+                 batch: bool = False, read_ahead: bool = False) -> None:
         if not break_s > 0 or abs(break_s / FRAME_S - _frames(break_s)) > 1e-6:
             raise ValueError(f"break_s must be a positive whole number of 20 ms frames, "
                              f"got {break_s!r}")
         self._sink = sink
         self._resolve = resolve
         self._batch = batch
+        self._read_ahead = read_ahead
         self._quiet_rms = quiet_rms
         self._lead = _frames(FADE_S)
         self._min_pause = _frames(MIN_PAUSE_S)
@@ -340,6 +343,8 @@ class FaceTimeline:
         wait = total
         for place, _, _ in self._placed:
             wait = min(wait, self._earliest_switch(place))
+        if self._read_ahead:
+            wait = min(wait, total - self._lead)
         next_pause = len(self._pauses.at) + 1
         forming = self._pauses.forming_since(total)
         if forming is not None and any(k == next_pause for k, _, _ in self._by_sentence):
