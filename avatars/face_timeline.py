@@ -4,6 +4,7 @@
 #  each 20 ms frame with the face in force.
 ###############################################################################
 
+import dataclasses
 import json
 import math
 from collections import deque
@@ -21,13 +22,6 @@ MAX_FACE_CHANGES = 64
 # A change placed by its share of the clip moves to a break this close to it.
 SNAP_S = 1.0
 QUIET_RMS = 0.01  # about -40 dBFS
-DEFAULT_BREAK_S = 0.3
-# The avatar cross-fades into a new face set over 6 video frames at 25 fps (CrossFade(6) in
-# base_avatar.process_frames). A switch starts that long before its change, so the new face
-# is in by the time the change is due.
-FADE_S = 0.24
-# Quiet this long within that lead is a pause: the fade starts there, with the mouth closed.
-MIN_PAUSE_S = 0.06
 
 Frame = NDArray[np.float32]
 Sink = Callable[[Frame, dict], None]
@@ -61,7 +55,8 @@ def _number(item: dict, key: str) -> float | None:
 def parse_face_change(item: object) -> FaceChange:
     """One face change from a decoded JSON object; keys it does not know are ignored."""
     if not isinstance(item, dict):
-        raise ValueError(f"a face change must be an object, got {item!r}")  # noqa: TRY004 - callers catch ValueError
+        # ValueError, not TypeError: callers treat every bad value alike
+        raise ValueError(f"a face change must be an object, got {item!r}")  # noqa: TRY004
     emotion = item.get("emotion")
     if not isinstance(emotion, str) or not emotion.strip():
         raise ValueError(f"emotion must be a non-empty string, got {emotion!r}")
@@ -100,24 +95,83 @@ def parse_face_changes(raw: object) -> tuple[FaceChange, ...]:
     return tuple(changes)
 
 
-class FaceSwitch:
-    """Whether face changes are applied at all (the admin page's switch)."""
+# name: (lowest, highest) seconds; every value is a whole number of 20 ms frames
+_TUNING_RANGES = {"break_s": (0.1, 2.0), "lead_s": (0.0, 1.0), "min_pause_s": (0.02, 0.5)}
 
-    def __init__(self, enabled: bool, unavailable: str | None = None) -> None:
+
+@dataclass(frozen=True)
+class FaceTuning:
+    """How face switches are timed; the admin page can change these while the server runs.
+
+    break_s: quiet that counts as a pause between sentences (for changes by sentence).
+    lead_s: how far a switch starts ahead of its change. The avatar cross-fades into a new
+    face set over 6 video frames at 25 fps (CrossFade(6) in base_avatar.process_frames), so
+    0.24 s has the new face in by the time the change is due. Streams read this far ahead.
+    min_pause_s: quiet this long within the lead is a pause, where the fade starts instead,
+    with the mouth closed.
+    """
+
+    break_s: float = 0.3
+    lead_s: float = 0.24
+    min_pause_s: float = 0.06
+
+    def __post_init__(self) -> None:
+        for name, (low, high) in _TUNING_RANGES.items():
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number, got {value!r}")  # noqa: TRY004
+            if not low <= value <= high or abs(value / FRAME_S - _frames(value)) > 1e-6:
+                raise ValueError(f"{name} must be a multiple of 0.02 from {low} to {high} s, "
+                                 f"got {value!r}")
+
+    def as_dict(self) -> dict:
+        return dataclasses.asdict(self)
+
+
+class FaceSwitch:
+    """Face changes on or off, and their timing: the admin page's settings.
+
+    Each reply takes the values in force when it starts.
+    """
+
+    def __init__(self, enabled: bool, tuning: FaceTuning | None = None,
+                 unavailable: str | None = None) -> None:
         self._enabled = enabled
+        self._tuning = tuning if tuning is not None else FaceTuning()
         self._unavailable = unavailable  # why faces can never change on this server
 
     @property
     def enabled(self) -> bool:
         return self._enabled and self._unavailable is None
 
-    def state(self) -> dict:
-        return {"enabled": self.enabled, "unavailable": self._unavailable}
+    @property
+    def tuning(self) -> FaceTuning:
+        return self._tuning
 
-    def set_enabled(self, enabled: bool) -> dict:
-        self._enabled = enabled
-        logger.info("face changes %s%s", "on" if self.enabled else "off",
-                    f": {self._unavailable}" if enabled and self._unavailable else "")
+    def state(self) -> dict:
+        return {"enabled": self.enabled, "unavailable": self._unavailable,
+                **self._tuning.as_dict()}
+
+    def update(self, values: dict) -> dict:
+        """Change any of enabled and the tuning values; all or none. ValueError says why."""
+        unknown = sorted(set(values) - {"enabled", *_TUNING_RANGES})
+        if unknown:
+            raise ValueError(f"unknown setting {unknown[0]!r}")
+        if not values:
+            raise ValueError("nothing to change")
+        enabled = values.get("enabled", self._enabled)
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be true or false")  # noqa: TRY004
+        tuning = dataclasses.replace(self._tuning, **{k: v for k, v in values.items()
+                                                      if k != "enabled"})
+        changed = tuning != self._tuning
+        self._enabled, self._tuning = enabled, tuning
+        if "enabled" in values:
+            logger.info("face changes %s%s", "on" if self.enabled else "off",
+                        f": {self._unavailable}" if enabled and self._unavailable else "")
+        if changed:
+            logger.info("face change timing: %s", ", ".join(
+                f"{k} {v:g} s" for k, v in tuning.as_dict().items()))
         return self.state()
 
 
@@ -179,7 +233,7 @@ class FaceTimeline:
 
     The face starts as base and stays until a change replaces it. A change has a place, the
     frame from which its face should show. Its switch comes earlier, so the avatar's
-    cross-fade is done by then: FADE_S before the place, or later where a pause starts within
+    cross-fade is done by then: tuning.lead_s before the place, or later where a pause starts within
     that lead, so the fade runs while the mouth is closed. A switch never reaches back across
     a hold, before an earlier switch, or before frames already sent: a change that arrives
     late switches on the next frame. Of switches on the same frame the last given wins. A
@@ -188,9 +242,10 @@ class FaceTimeline:
 
     A change by sentence k is placed at the k-th pause. On a stream (batch=False) frames pass
     straight through, except that the frames within the lead of a pending change wait until
-    its place has arrived, as do the last FADE_S of a quiet that may become the pause a
-    change by sentence waits for (at most FADE_S, well within the stream's pre-buffer, then
-    all go at once). read_ahead keeps the newest FADE_S of a stream back as well, so a change
+    its place has arrived, as do the last lead_s of a quiet that may become the pause a
+    change by sentence waits for (at most lead_s, 0.24 s by default, within the stream's
+    0.3 s pre-buffer; then all go at once). read_ahead keeps the newest lead_s of a stream
+    back as well, so a change
     that arrives with the audio it belongs to can still lead into the audio before it; holds
     and the end send it. A change by share alone is
     dropped, as a stream's length is unknown. An upload (batch=True) is held whole until
@@ -200,19 +255,16 @@ class FaceTimeline:
     """
 
     def __init__(self, sink: Sink, base: str, resolve: Resolve,
-                 break_s: float = DEFAULT_BREAK_S, quiet_rms: float = QUIET_RMS,
+                 tuning: FaceTuning = FaceTuning(), quiet_rms: float = QUIET_RMS,
                  batch: bool = False, read_ahead: bool = False) -> None:
-        if not break_s > 0 or abs(break_s / FRAME_S - _frames(break_s)) > 1e-6:
-            raise ValueError(f"break_s must be a positive whole number of 20 ms frames, "
-                             f"got {break_s!r}")
         self._sink = sink
         self._resolve = resolve
         self._batch = batch
         self._read_ahead = read_ahead
         self._quiet_rms = quiet_rms
-        self._lead = _frames(FADE_S)
-        self._min_pause = _frames(MIN_PAUSE_S)
-        self._pauses = _Pauses(_frames(break_s))
+        self._lead = _frames(tuning.lead_s)
+        self._min_pause = _frames(tuning.min_pause_s)
+        self._pauses = _Pauses(_frames(tuning.break_s))
         self._face = base
         self._seq = 0  # order changes were given in
         self._placed: list[tuple[int, int, FaceChange]] = []  # (place, seq, change), no switch yet

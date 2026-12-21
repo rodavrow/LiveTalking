@@ -21,7 +21,7 @@ from test_emotion_store import FakeLoader
 from test_stream_audio_routes import StreamSession
 
 from avatars.emotion import EmotionConfig, EmotionController, EmotionSetStore
-from avatars.face_timeline import FaceSwitch
+from avatars.face_timeline import FaceSwitch, FaceTuning
 
 LOUD_FRAME = np.full(320, 3000, dtype="<i2").tobytes()
 UNAVAILABLE = "needs model wav2lip with emotion_enabled"
@@ -85,8 +85,9 @@ class FacesTestCase(AioHTTPTestCase):
         app = web.Application()
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", web.NotAppKeyWarning)
-            app["opt"] = SimpleNamespace(emotion_labels_parsed=LABELS, emotion_faces_break_s=0.3)
-            app["face_switch"] = self.face_switch = FaceSwitch(self.enabled, self.unavailable)
+            app["opt"] = SimpleNamespace(emotion_labels_parsed=LABELS)
+            app["face_switch"] = self.face_switch = FaceSwitch(self.enabled,
+                                                               unavailable=self.unavailable)
         app.router.add_post("/humanaudio", routes.humanaudio)
         app.router.add_get("/stream_audio", routes.stream_audio)
         app.router.add_post("/set_emotion", routes.set_emotion)
@@ -335,7 +336,8 @@ class StreamSwitchedOffTests(StreamCase):
 class AdminSwitchTests(FacesTestCase):
     async def test_get_shows_the_state(self):
         body = await (await self.client.get("/api/admin/emotion_faces")).json()
-        self.assertEqual(body["data"], {"enabled": True, "unavailable": None})
+        self.assertEqual(body["data"], {"enabled": True, "unavailable": None,
+                                        "break_s": 0.3, "lead_s": 0.24, "min_pause_s": 0.06})
 
     async def test_off_applies_to_the_next_upload_and_on_again(self):
         session = self.use_session(UploadSession())
@@ -349,12 +351,32 @@ class AdminSwitchTests(FacesTestCase):
         self.assertEqual(faces_of(session), ["happy"] * 5 + ["sad"] * 5)
 
     async def test_enabled_must_be_a_boolean(self):
-        for body in ({"enabled": "true"}, {"enabled": 1}, {}, ["enabled"]):
+        for body in ({"enabled": "true"}, {"enabled": 1}):
             with self.subTest(body=body):
                 reply = await self.switch(body)
                 self.assertEqual((reply["code"], reply["msg"]),
                                  (-1, "enabled must be true or false"))
         self.assertTrue(self.face_switch.enabled)
+
+    async def test_timing_changes_apply_to_the_next_reply(self):
+        session = self.use_session(UploadSession())
+        body = await self.switch({"lead_s": 0.1})
+        self.assertEqual((body["code"], body["data"]["lead_s"]), (0, 0.1))
+        await self.upload([{"emotion": "sad", "at_s": 0.5}], frames=40)
+        self.assertEqual(faces_of(session).index("sad"), 20)
+
+    async def test_bad_settings_are_refused_with_the_reason_and_change_nothing(self):
+        cases = [({"lead_s": 0.25}, "lead_s must be a multiple of 0.02 from 0.0 to 1.0 s"),
+                 ({"break_s": "0.3"}, "break_s must be a number"),
+                 ({"fade_s": 0.2}, "unknown setting 'fade_s'"),
+                 ({}, "nothing to change"),
+                 (["enabled"], "invalid json")]
+        for body, msg in cases:
+            with self.subTest(body=body):
+                reply = await self.switch(body)
+                self.assertEqual(reply["code"], -1)
+                self.assertTrue(reply["msg"].startswith(msg), reply["msg"])
+        self.assertEqual(self.face_switch.tuning, FaceTuning())
 
     async def test_bad_json_is_refused(self):
         resp = await self.client.post("/api/admin/emotion_faces", data="{")
@@ -366,7 +388,8 @@ class AdminSwitchUnavailableTests(FacesTestCase):
 
     async def test_get_shows_why_it_is_off(self):
         body = await (await self.client.get("/api/admin/emotion_faces")).json()
-        self.assertEqual(body["data"], {"enabled": False, "unavailable": UNAVAILABLE})
+        self.assertEqual((body["data"]["enabled"], body["data"]["unavailable"]),
+                         (False, UNAVAILABLE))
 
     async def test_turning_on_is_an_error_that_says_why(self):
         reply = await self.switch({"enabled": True})
@@ -405,5 +428,6 @@ class AdminConfigTests(AioHTTPTestCase):
         body = await (await self.client.get("/api/admin/config")).json()
         self.assertEqual(body["code"], 0, body.get("msg"))
         config = body["data"]["config"]
-        self.assertEqual((config["emotion_faces_enabled"], config["emotion_faces_break_s"]),
-                         (True, 0.3))
+        self.assertEqual([config[f"emotion_faces_{name}"]
+                          for name in ("enabled", "break_s", "lead_s", "min_pause_s")],
+                         [True, 0.3, 0.24, 0.06])

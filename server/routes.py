@@ -90,8 +90,7 @@ def _face_timeline(app, avatar_session, base, changes, sink, batch, read_ahead=F
                         len(changes))
         return None
     timeline = FaceTimeline(sink, base, avatar_session.emotion.face_label,
-                            break_s=app['opt'].emotion_faces_break_s, batch=batch,
-                            read_ahead=read_ahead)
+                            tuning=switch.tuning, batch=batch, read_ahead=read_ahead)
     for change in changes:
         timeline.add(change)
     return timeline
@@ -624,7 +623,10 @@ async def admin_config(request):
 
 
 async def admin_emotion_faces(request):
-    """Admin: GET the face changes switch; POST {"enabled": true|false} to change it."""
+    """Admin: GET face change settings; POST any of enabled, break_s, lead_s, min_pause_s.
+
+    Changes apply to replies that start afterwards and last until the server restarts.
+    """
     switch = request.app.get('face_switch')
     if switch is None:
         return json_error("face changes are not set up on this server")
@@ -634,11 +636,13 @@ async def admin_emotion_faces(request):
         params = await request.json()
     except ValueError:
         return json_error("invalid json")
-    enabled = params.get('enabled') if isinstance(params, dict) else None
-    if not isinstance(enabled, bool):
-        return json_error("enabled must be true or false")
-    state = switch.set_enabled(enabled)
-    if enabled and not state['enabled']:
+    if not isinstance(params, dict):
+        return json_error("invalid json")
+    try:
+        state = switch.update(params)
+    except ValueError as e:
+        return json_error(str(e))
+    if params.get('enabled') is True and not state['enabled']:
         return json_error(f"face changes stay off: {state['unavailable']}")
     return json_ok(data=state)
 

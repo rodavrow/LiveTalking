@@ -230,6 +230,24 @@
                             <input class="form-check-input" type="checkbox" role="switch" id="emotionFacesSwitch" disabled>
                             <label class="form-check-label" for="emotionFacesSwitch">表情变化（回复中脸部跟随情绪变化）</label>
                         </div>
+                        <div class="row g-2 mt-1">
+                            <div class="col-sm-4">
+                                <label class="form-label small mb-1" for="emotionFacesLead">提前量（秒）</label>
+                                <input type="number" class="form-control form-control-sm" id="emotionFacesLead" step="0.02" min="0" max="1" title="表情切换比变化点提前的时间；0.24 与淡入淡出时长一致" disabled>
+                            </div>
+                            <div class="col-sm-4">
+                                <label class="form-label small mb-1" for="emotionFacesPause">停顿（秒）</label>
+                                <input type="number" class="form-control form-control-sm" id="emotionFacesPause" step="0.02" min="0.02" max="0.5" title="提前量内达到此长度的静音时，在静音处开始淡入" disabled>
+                            </div>
+                            <div class="col-sm-4">
+                                <label class="form-label small mb-1" for="emotionFacesBreak">句间停顿（秒）</label>
+                                <input type="number" class="form-control form-control-sm" id="emotionFacesBreak" step="0.02" min="0.1" max="2" title="视为句子之间停顿的静音长度" disabled>
+                            </div>
+                        </div>
+                        <div class="d-flex align-items-center gap-2 mt-2">
+                            <button type="button" class="btn btn-sm btn-outline-primary" id="emotionFacesSave" disabled>保存时间设置</button>
+                            <span class="small text-muted">须为 0.02 秒的整数倍。服务器重启前有效；启动值见 config.yaml。</span>
+                        </div>
                         <div class="small text-muted mt-1" id="emotionFacesStatus">加载中...</div>
                     </div>
                 </div>
@@ -385,9 +403,17 @@
         }
 
         // Messages go in with .text(): they come from the server.
+        const FACE_TIMING = { lead_s: '#emotionFacesLead', min_pause_s: '#emotionFacesPause', break_s: '#emotionFacesBreak' };
+
+        function setFaceControlsDisabled(disabled) {
+            $('#emotionFacesSwitch, #emotionFacesSave').prop('disabled', disabled);
+            Object.values(FACE_TIMING).forEach((id) => $(id).prop('disabled', disabled));
+        }
+
         function renderEmotionFaces(state) {
-            $('#emotionFacesSwitch').prop('checked', state.enabled)
-                .prop('disabled', state.unavailable !== null);
+            setFaceControlsDisabled(state.unavailable !== null);
+            $('#emotionFacesSwitch').prop('checked', state.enabled);
+            Object.entries(FACE_TIMING).forEach(([key, id]) => $(id).val(state[key]));
             $('#emotionFacesStatus').text(state.unavailable
                 ? '不可用：' + state.unavailable
                 : (state.enabled ? '开启' : '关闭'));
@@ -400,39 +426,55 @@
                 if (result.code === 0) {
                     renderEmotionFaces(result.data);
                 } else {
-                    $('#emotionFacesSwitch').prop('disabled', true);
+                    setFaceControlsDisabled(true);
                     $('#emotionFacesStatus').text(result.msg);
                 }
             } catch (err) {
-                $('#emotionFacesSwitch').prop('disabled', true);
+                setFaceControlsDisabled(true);
                 $('#emotionFacesStatus').text('无法连接服务器');
             }
         }
 
-        async function setEmotionFaces(enabled) {
-            $('#emotionFacesSwitch').prop('disabled', true);
-            $('#emotionFacesStatus').text('切换中...');
-            let error = null;
+        // Sends a change, shows the server's answer, then the settings as they now are.
+        async function postEmotionFaces(body, busy, done) {
+            setFaceControlsDisabled(true);
+            $('#emotionFacesStatus').text(busy);
+            let message = done;
             try {
                 const response = await fetch('/api/admin/emotion_faces', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: enabled })
+                    body: JSON.stringify(body)
                 });
                 const result = await response.json();
                 if (result.code !== 0) {
-                    error = result.msg;
+                    message = result.msg;
                 }
             } catch (err) {
-                error = '无法连接服务器';
+                message = '无法连接服务器';
             }
             await fetchEmotionFaces();
-            if (error !== null) {
-                $('#emotionFacesStatus').text(error);
+            if (message !== null) {
+                $('#emotionFacesStatus').text(message);
             }
         }
 
-        $(document).on('change', '#emotionFacesSwitch', (e) => setEmotionFaces(e.target.checked));
+        function saveFaceTiming() {
+            const body = {};
+            for (const [key, id] of Object.entries(FACE_TIMING)) {
+                const value = Number($(id).val());
+                if ($(id).val() === '' || !Number.isFinite(value)) {
+                    $('#emotionFacesStatus').text('每个值都必须是数字');
+                    return Promise.resolve();
+                }
+                body[key] = value;
+            }
+            return postEmotionFaces(body, '保存中...', '已保存，从下一条回复开始生效');
+        }
+
+        $(document).on('change', '#emotionFacesSwitch',
+            (e) => postEmotionFaces({ enabled: e.target.checked }, '切换中...', null));
+        $(document).on('click', '#emotionFacesSave', saveFaceTiming);
 
         function refreshData() {
             const icon = $('.bi-arrow-clockwise');

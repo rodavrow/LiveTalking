@@ -143,7 +143,7 @@ def make_recording_store(opt):
 def main():
     global rtc_manager, opt, model, load_avatar, emotion_store
     # 解析命令行参数
-    from config import parse_args
+    from config import face_tuning_from_opts, parse_args
     opt = parse_args()
 
     # 初始化管理数据库（形象管理）
@@ -204,7 +204,7 @@ def main():
     appasync["recordings"] = make_recording_store(opt)
     # off: replies keep the face they start with, as before face changes existed
     appasync["face_switch"] = FaceSwitch(
-        opt.emotion_faces_enabled,
+        opt.emotion_faces_enabled, face_tuning_from_opts(opt),
         unavailable=None if emotion_store is not None else "needs model wav2lip with emotion_enabled")
 
     appasync.on_shutdown.append(on_shutdown)

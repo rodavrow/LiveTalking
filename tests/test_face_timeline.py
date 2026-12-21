@@ -11,6 +11,7 @@ from avatars.face_timeline import (
     FaceChange,
     FaceSwitch,
     FaceTimeline,
+    FaceTuning,
     parse_face_change,
     parse_face_changes,
 )
@@ -98,16 +99,58 @@ class ParseFaceChangesTests(unittest.TestCase):
         self.assertEqual(len(parse_face_changes(raw)), MAX_FACE_CHANGES)
 
 
+class FaceTuningTests(unittest.TestCase):
+    def test_defaults(self):
+        self.assertEqual(FaceTuning().as_dict(),
+                         {"break_s": 0.3, "lead_s": 0.24, "min_pause_s": 0.06})
+
+    def test_the_ends_of_each_range_are_allowed(self):
+        FaceTuning(break_s=0.1, lead_s=0, min_pause_s=0.02)
+        FaceTuning(break_s=2.0, lead_s=1.0, min_pause_s=0.5)
+
+    def test_values_out_of_range_or_between_frames_are_refused(self):
+        bad = {"break_s": (0.08, 2.02, 0.31), "lead_s": (-0.02, 1.02, 0.25),
+               "min_pause_s": (0, 0.52), }
+        for name, values in bad.items():
+            for value in values:
+                with self.subTest(name=name, value=value), \
+                        self.assertRaisesRegex(ValueError, f"^{name} must be a multiple of 0.02"):
+                    FaceTuning(**{name: value})
+
+    def test_values_that_are_not_numbers_are_refused(self):
+        for value in ("0.3", None, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "must be a number"):
+                FaceTuning(break_s=value)  # pyright: ignore[reportArgumentType]
+
+
 class FaceSwitchTests(unittest.TestCase):
     def test_switches_off_and_on(self):
         switch = FaceSwitch(True)
-        self.assertEqual(switch.set_enabled(False), {"enabled": False, "unavailable": None})
-        self.assertTrue(switch.set_enabled(True)["enabled"])
+        self.assertFalse(switch.update({"enabled": False})["enabled"])
+        self.assertTrue(switch.update({"enabled": True})["enabled"])
+
+    def test_state_shows_the_timing(self):
+        self.assertEqual(FaceSwitch(True, FaceTuning(lead_s=0.1)).state(),
+                         {"enabled": True, "unavailable": None,
+                          "break_s": 0.3, "lead_s": 0.1, "min_pause_s": 0.06})
+
+    def test_timing_changes_without_touching_the_rest(self):
+        switch = FaceSwitch(False)
+        state = switch.update({"lead_s": 0.4, "min_pause_s": 0.1})
+        self.assertEqual(switch.tuning, FaceTuning(lead_s=0.4, min_pause_s=0.1))
+        self.assertFalse(state["enabled"])
+
+    def test_a_bad_update_changes_nothing(self):
+        switch = FaceSwitch(True)
+        for values in ({"enabled": False, "lead_s": 5}, {"enabled": "no"}, {"fade": 1}, {}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                switch.update(values)
+        self.assertEqual((switch.enabled, switch.tuning), (True, FaceTuning()))
 
     def test_stays_off_where_faces_cannot_change(self):
         switch = FaceSwitch(True, unavailable="needs model wav2lip with emotion_enabled")
         self.assertFalse(switch.enabled)
-        self.assertFalse(switch.set_enabled(True)["enabled"])
+        self.assertFalse(switch.update({"enabled": True})["enabled"])
 
 
 class StreamTimelineTests(unittest.TestCase):
@@ -428,19 +471,43 @@ class BatchTimelineTests(unittest.TestCase):
         self.assertEqual(self.sink.faces, ["sad"] * 5)
 
 
-class SettingsTests(unittest.TestCase):
-    def test_break_s_must_be_whole_positive_frames(self):
-        for break_s in (0, -0.02, 0.31):
-            with self.subTest(break_s=break_s), self.assertRaises(ValueError):
-                FaceTimeline(Collector(), "happy", resolve, break_s=break_s)
-
+class TuningTests(unittest.TestCase):
     def test_break_s_sets_the_quiet_needed(self):
         sink = Collector()
-        timeline = FaceTimeline(sink, "happy", resolve, break_s=0.1)
+        timeline = FaceTimeline(sink, "happy", resolve, tuning=FaceTuning(break_s=0.1))
         timeline.add(FaceChange("sad", sentence=1))
         for frame in [LOUD] * 5 + [QUIET] * 5 + [LOUD] * 5:
             timeline.put(frame, {})
         self.assertEqual(sink.faces.index("sad"), 5)  # the pause starts at 5, inside the lead
+
+    def test_lead_s_sets_how_early_a_switch_starts(self):
+        for lead_s, first in ((0, 25), (0.1, 20), (0.4, 5)):
+            with self.subTest(lead_s=lead_s):
+                sink = Collector()
+                timeline = FaceTimeline(sink, "happy", resolve, tuning=FaceTuning(lead_s=lead_s))
+                timeline.add(FaceChange("sad", at_s=0.5))
+                for _ in range(40):
+                    timeline.put(LOUD, {})
+                self.assertEqual(sink.faces.index("sad"), first)
+
+    def test_min_pause_s_sets_the_quiet_the_fade_waits_for(self):
+        for min_pause_s, first in ((0.04, 20), (0.06, 13)):
+            with self.subTest(min_pause_s=min_pause_s):
+                sink = Collector()
+                timeline = FaceTimeline(sink, "happy", resolve,
+                                        tuning=FaceTuning(min_pause_s=min_pause_s))
+                timeline.add(FaceChange("sad", at_s=0.5))
+                for frame in [LOUD] * 20 + [QUIET] * 2 + [LOUD] * 18:
+                    timeline.put(frame, {})
+                self.assertEqual(sink.faces.index("sad"), first)
+
+    def test_read_ahead_follows_lead_s(self):
+        sink = Collector()
+        timeline = FaceTimeline(sink, "happy", resolve, tuning=FaceTuning(lead_s=0.1),
+                                read_ahead=True)
+        for _ in range(30):
+            timeline.put(LOUD, {})
+        self.assertEqual(len(sink.frames), 25)
 
 
 if __name__ == "__main__":

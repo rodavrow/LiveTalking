@@ -7,6 +7,7 @@ import json
 import os
 
 from avatars.emotion import parse_custom_config, parse_labels
+from avatars.face_timeline import FaceTuning
 from utils.logger import logger
 
 try:
@@ -57,10 +58,17 @@ def validate_emotion_opts(opt) -> str | None:
         return f"emotion_labels must be a comma-separated string, got {opt.emotion_labels!r}"
     if not opt.emotion_ttl_s > 0:
         return f"emotion_ttl_s must be greater than 0, got {opt.emotion_ttl_s!r}"
-    break_s = opt.emotion_faces_break_s
-    if not break_s > 0 or abs(break_s * 50 - round(break_s * 50)) > 1e-6:
-        return f"emotion_faces_break_s must be a positive multiple of 0.02, got {break_s!r}"
+    try:
+        face_tuning_from_opts(opt)
+    except ValueError as e:
+        return f"emotion_faces_{e}"
     return None
+
+
+def face_tuning_from_opts(opt) -> FaceTuning:
+    """The start values of the face change timing, which the admin page can change later."""
+    return FaceTuning(break_s=opt.emotion_faces_break_s, lead_s=opt.emotion_faces_lead_s,
+                      min_pause_s=opt.emotion_faces_min_pause_s)
 
 
 def parse_args():
@@ -108,7 +116,13 @@ def parse_args():
                              "(the admin page switches it later)")
     parser.add_argument('--emotion_faces_break_s', type=float, default=0.3,
                         help="seconds of quiet that count as a break between sentences, "
-                             "for face changes placed by sentence")
+                             "for face changes placed by sentence (admin page: live)")
+    parser.add_argument('--emotion_faces_lead_s', type=float, default=0.24,
+                        help="seconds a face switch starts ahead of its change; 0.24 matches "
+                             "the avatar's cross-fade (admin page: live)")
+    parser.add_argument('--emotion_faces_min_pause_s', type=float, default=0.06,
+                        help="seconds of quiet within the lead where the fade starts instead "
+                             "(admin page: live)")
 
     # ─── TTS ───────────────────────────────────────────────────────────
     parser.add_argument('--tts', type=str, default='edgetts',

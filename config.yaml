@@ -21,7 +21,10 @@ emotion_enabled: true          # per-emotion talking frame sets (wav2lip only)
 emotion_labels: 'neutral,happy,sad,angry,sarcastic'  # accepted emotion names; neutral is always added
 emotion_ttl_s: 30              # seconds a /set_emotion stays pending
 emotion_faces_enabled: true    # apply face changes within a reply (at start; the admin page switches it)
-emotion_faces_break_s: 0.3     # quiet that counts as a break between sentences (multiple of 0.02)
+# Face change timing, all multiples of 0.02 s; start values, the admin page tunes them live.
+emotion_faces_break_s: 0.3     # quiet that counts as a break between sentences (0.1-2.0)
+emotion_faces_lead_s: 0.24     # a switch starts this far ahead of its change: the cross-fade (0-1.0)
+emotion_faces_min_pause_s: 0.06  # quiet within the lead where the fade starts instead (0.02-0.5)
 
 # -------- TTS ----------------------------------------------------------
 tts: edgetts                   # edgetts / gpt-sovits / cosyvoice / fishtts / tencent / doubao / indextts2 / azuretts / qwentts
