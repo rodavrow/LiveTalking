@@ -172,13 +172,19 @@ async def stream_audio(request):
     try:
         await ws.prepare(request)
         datainfo = {'reply_id': reply_id}
+
+        def feed_if_current(frame, eventpoint):
+            # a timeline holds frames back briefly; they must not play once the reply is cancelled
+            if state.is_feeding(reply_id):
+                avatar_session.put_audio_frame(frame, eventpoint)
+
         if avatar_session.emotion is not None:
             # after prepare, so a failed upgrade does not use up the pending emotion
             datainfo['emotion'], faces = avatar_session.emotion.upload_tags(
                 request.query.get('emotion'))
             # made even with no pending faces: the reply's own may still come as messages
             timeline = _face_timeline(request.app, avatar_session, datainfo['emotion'], faces,
-                                      avatar_session.put_audio_frame, batch=False)
+                                      feed_if_current, batch=False)
         sink = timeline.put if timeline is not None else avatar_session.put_audio_frame
         feeder = ReplyFeeder(sink, datainfo, allowed=lambda: state.is_feeding(reply_id))
         if not closer.requested:  # an interrupt during the upgrade gets "cancelled" instead

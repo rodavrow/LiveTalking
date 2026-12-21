@@ -6,6 +6,7 @@
 
 import json
 import math
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -21,6 +22,12 @@ MAX_FACE_CHANGES = 64
 SNAP_S = 1.0
 QUIET_RMS = 0.01  # about -40 dBFS
 DEFAULT_BREAK_S = 0.3
+# The avatar cross-fades into a new face set over 6 video frames at 25 fps (CrossFade(6) in
+# base_avatar.process_frames). A switch starts that long before its change, so the new face
+# is in by the time the change is due.
+FADE_S = 0.24
+# Quiet this long within that lead is a pause: the fade starts there, with the mouth closed.
+MIN_PAUSE_S = 0.06
 
 Frame = NDArray[np.float32]
 Sink = Callable[[Frame, dict], None]
@@ -118,50 +125,75 @@ def _frames(seconds: float) -> int:
     return round(seconds / FRAME_S)
 
 
-def _loud(frame: Frame, quiet_rms: float) -> bool:
-    return float(np.sqrt(np.mean(np.square(frame)))) >= quiet_rms
+def _quiet(frame: Frame, quiet_rms: float) -> bool:
+    return float(np.sqrt(np.mean(np.square(frame)))) < quiet_rms
 
 
-class _Breaks:
-    """Counts breaks: break_frames or more of quiet (or a hold), then sound again.
+class _Pauses:
+    """Finds a reply's pauses between sentences: break_frames of quiet, or a hold.
 
-    Quiet before the reply's first sound is not a break. A break is counted on the first
-    loud frame after it, where the next sentence starts.
+    Quiet before the reply's first sound is not a pause. A pause is placed on the frame after
+    the one that makes it long enough, or on the first frame after a hold, so the frames
+    before its place are the pause.
     """
 
-    def __init__(self, break_frames: int, quiet_rms: float) -> None:
+    def __init__(self, break_frames: int) -> None:
         self._break_frames = break_frames
-        self._quiet_rms = quiet_rms
         self._heard = False
         self._quiet_run = 0
-        self.at: list[int] = []  # frame index of each break
+        self._counted = False  # the current quiet already made a pause
+        self.at: list[int] = []
+        self.holds: list[int] = []  # first frame after each hold
+        self.last_sound = -1  # frame index of the latest sound
 
-    def step(self, index: int, frame: Frame, after_hold: bool) -> None:
-        """Note one frame of the reply."""
-        if after_hold:  # a hold is a break however short its quiet, and only one
-            self._quiet_run = max(self._quiet_run, self._break_frames)
-        if not _loud(frame, self._quiet_rms):
-            self._quiet_run += 1
+    def step(self, index: int, quiet: bool) -> None:
+        if not quiet:
+            self._heard = True
+            self._quiet_run = 0
+            self._counted = False
+            self.last_sound = index
             return
-        ended = self._heard and self._quiet_run >= self._break_frames
-        self._heard = True
-        self._quiet_run = 0
-        if ended:
-            self.at.append(index)
+        self._quiet_run += 1
+        if self._quiet_run >= self._break_frames:
+            self._add(index + 1)
+
+    def hold(self, next_frame: int) -> None:
+        self._add(next_frame)
+        if not self.holds or self.holds[-1] != next_frame:
+            self.holds.append(next_frame)
+
+    def forming_since(self, total: int) -> int | None:
+        """First frame of the quiet that may yet become the next pause, or None."""
+        if self._heard and not self._counted and self._quiet_run > 0:
+            return total - self._quiet_run
+        return None
+
+    def _add(self, place: int) -> None:
+        if self._heard and not self._counted:
+            self.at.append(place)
+            self._counted = True
 
 
 class FaceTimeline:
     """Sits between one reply's frames and the avatar and sets each frame's 'emotion'.
 
-    The face starts as base and stays until a change replaces it. A change applies on the
-    first frame at or after its place; one that arrives late applies on the next frame, and
-    of changes on the same frame the last given wins. A change whose set cannot show (unknown
-    label, no set for this avatar, not loaded) is skipped and the face stays.
+    The face starts as base and stays until a change replaces it. A change has a place, the
+    frame from which its face should show. Its switch comes earlier, so the avatar's
+    cross-fade is done by then: FADE_S before the place, or later where a pause starts within
+    that lead, so the fade runs while the mouth is closed. A switch never reaches back across
+    a hold, before an earlier switch, or before frames already sent: a change that arrives
+    late switches on the next frame. Of switches on the same frame the last given wins. A
+    change whose set cannot show (unknown label, no set for this avatar, not loaded) is
+    skipped and the face stays.
 
-    Streams (batch=False) pass frames straight through; a change by sentence k waits for the
-    k-th break, and one by share alone is dropped (a stream's length is unknown). Uploads
-    (batch=True) hold all frames until flush() or the 'end' frame, then place changes by
-    share at the break nearest that point of the clip (within SNAP_S), else at the point.
+    A change by sentence k is placed at the k-th pause. On a stream (batch=False) frames pass
+    straight through, except that the frames within the lead of a pending change wait until
+    its place has arrived, as do the last FADE_S of a quiet that may become the pause a
+    change by sentence waits for (at most FADE_S, well within the stream's pre-buffer, then
+    all go at once); a change by share alone is
+    dropped, as a stream's length is unknown. An upload (batch=True) is held whole until
+    flush() or its 'end' frame; a change by share goes to the pause nearest that point of
+    the clip (within SNAP_S), else to the point, and a pause the clip ends in is not counted.
     Not thread-safe: one reply feeds it from one place at a time.
     """
 
@@ -174,16 +206,19 @@ class FaceTimeline:
         self._sink = sink
         self._resolve = resolve
         self._batch = batch
-        self._break_frames = _frames(break_s)
         self._quiet_rms = quiet_rms
-        self._breaks = _Breaks(self._break_frames, quiet_rms)
+        self._lead = _frames(FADE_S)
+        self._min_pause = _frames(MIN_PAUSE_S)
+        self._pauses = _Pauses(_frames(break_s))
         self._face = base
         self._seq = 0  # order changes were given in
-        self._timed: list[tuple[int, int, FaceChange]] = []  # (frame, seq, change)
+        self._placed: list[tuple[int, int, FaceChange]] = []  # (place, seq, change), no switch yet
         self._by_sentence: list[tuple[int, int, FaceChange]] = []  # (k, seq, change)
         self._unplaced: list[FaceChange] = []  # batch: by sentence or share, placed at flush
-        self._held: list[tuple[Frame, dict]] = []
-        self._holds: set[int] = set()  # frames that follow a hold
+        self._switches: list[tuple[int, int, FaceChange]] = []  # (frame, seq, change)
+        self._last_switch = 0
+        self._quiet: list[bool] = []  # per frame received
+        self._held: deque[tuple[Frame, dict]] = deque()
         self._sent = 0
         self._shown: list[tuple[int, str]] = [(0, base)]
         self._skipped: list[str] = []
@@ -194,7 +229,7 @@ class FaceTimeline:
         self._resolve(change.emotion)  # starts loading a set the reply will need
         self._seq += 1
         if change.at_s is not None:
-            self._timed.append((_frames(change.at_s), self._seq, change))
+            self._placed.append((_frames(change.at_s), self._seq, change))
         elif self._batch:
             self._unplaced.append(change)
         elif change.sentence is not None:
@@ -203,81 +238,128 @@ class FaceTimeline:
             self._skip(change, "a stream has no length to take a share of")
 
     def hold(self, next_frame: int) -> None:
-        """The stream paused before frame next_frame (counted from 0): that is a break."""
-        self._holds.add(next_frame)
+        """The stream paused before frame next_frame (counted from 0): a pause. Sends what waits."""
+        self._pauses.hold(next_frame)
+        if not self._batch:
+            self._advance(cut=True)
 
     def put(self, frame: Frame, eventpoint: dict) -> None:
-        if not self._batch:
-            self._send(frame, eventpoint)
-            return
+        quiet = _quiet(frame, self._quiet_rms)
+        self._pauses.step(len(self._quiet), quiet)
+        self._quiet.append(quiet)
         self._held.append((frame, eventpoint))
         if eventpoint.get("status") == "end":
             self.flush()
+        elif not self._batch:
+            self._advance()
 
     def flush(self) -> None:
-        """Batch: place the changes and send every frame held. Safe to call again."""
-        if not self._held:
-            return
-        held, self._held = self._held, []
-        self._place(held)
-        for frame, eventpoint in held:
-            self._send(frame, eventpoint)
+        """Send every frame held: the end of an upload or of a stream. Safe to call again."""
+        if self._batch and self._unplaced:
+            self._place_in_clip()
+        self._advance(cut=True, final=True)
 
     def summary(self) -> str:
         """What the face showed and which changes were not used, for the log."""
-        for _, _, change in self._timed:
+        for _, _, change in self._placed:
             self._skip(change, "past the end of the reply")
         for k, _, change in self._by_sentence:
-            self._skip(change, f"the reply has {len(self._breaks.at)} breaks, not {k}")
-        self._timed, self._by_sentence = [], []
+            self._skip(change, f"the reply has {len(self._pauses.at)} breaks, not {k}")
+        self._placed, self._by_sentence = [], []
         faces = [self._shown[0][1]]
         faces += [f"{label} at {index * FRAME_S:.2f} s" for index, label in self._shown[1:]]
         text = f"face {', '.join(faces)}"
         return text + (f"; skipped {'; '.join(self._skipped)}" if self._skipped else "")
 
-    def _place(self, held: list[tuple[Frame, dict]]) -> None:
-        total = len(held)
-        breaks = _Breaks(self._break_frames, self._quiet_rms)
-        for index, (frame, _) in enumerate(held):
-            breaks.step(self._sent + index, frame, False)
+    def _place_in_clip(self) -> None:
+        total = len(self._quiet)
+        pauses = [p for p in self._pauses.at if p <= self._pauses.last_sound]
         snap = _frames(SNAP_S)
         earliest = 0  # a snapped change never lands before the one given before it
         for change in self._unplaced:
             self._seq += 1
             if change.share is not None:
-                point = self._sent + min(round(change.share * total), total - 1)
-                near = [b for b in breaks.at if b >= earliest and abs(b - point) <= snap]
-                place = min(near, key=lambda b: abs(b - point)) if near else point
-            elif change.sentence is not None and change.sentence <= len(breaks.at):
-                place = breaks.at[change.sentence - 1]
+                point = min(round(change.share * total), total - 1)
+                near = [p for p in pauses if p >= earliest and abs(p - point) <= snap]
+                place = min(near, key=lambda p: abs(p - point)) if near else point
+            elif change.sentence is not None and change.sentence <= len(pauses):
+                place = pauses[change.sentence - 1]
             else:
-                self._skip(change, f"the clip has {len(breaks.at)} breaks")
+                self._skip(change, f"the clip has {len(pauses)} breaks")
                 continue
-            self._timed.append((place, self._seq, change))
+            self._placed.append((place, self._seq, change))
             earliest = place
         self._unplaced = []
 
-    def _send(self, frame: Frame, eventpoint: dict) -> None:
-        index = self._sent
-        self._breaks.step(index, frame, index in self._holds)
-        self._holds.discard(index)
-        self._apply_due(index)
-        tagged = dict(eventpoint)
-        tagged["emotion"] = self._face
-        self._sink(frame, tagged)
-        self._sent += 1
+    def _advance(self, cut: bool = False, final: bool = False) -> None:
+        """Turn places into switches where the audio allows, then send what is decided.
 
-    def _apply_due(self, index: int) -> None:
-        # a change by sentence is due once its break is heard, or now if it came after it
-        heard = len(self._breaks.at)
-        due_by_sentence = [(index, seq, c) for k, seq, c in self._by_sentence if k <= heard]
-        if due_by_sentence:
-            self._by_sentence = [e for e in self._by_sentence if e[0] > heard]
-            self._timed.extend(due_by_sentence)
-        due = sorted(e for e in self._timed if e[0] <= index)
+        cut: no more frames for now (a hold, or the end); final: none at all.
+        """
+        heard = len(self._pauses.at)
+        for k, seq, change in self._by_sentence:
+            if k <= heard:
+                self._placed.append((self._pauses.at[k - 1], seq, change))
+        self._by_sentence = [e for e in self._by_sentence if e[0] > heard]
+        self._decide(final)
+        self._send_until(len(self._quiet) if cut else self._wait_from())
+
+    def _decide(self, final: bool) -> None:
+        total = len(self._quiet)
+        self._placed.sort()
+        while self._placed:
+            place, seq, change = self._placed[0]
+            if final and place >= total:
+                break  # past the end, for the summary
+            if place > total:
+                break  # its lead is not all here yet
+            start = self._earliest_switch(place)
+            switch = self._pause_in(start, place)
+            switch = start if switch is None else switch
+            self._placed.pop(0)
+            self._switches.append((switch, seq, change))
+            self._last_switch = switch
+
+    def _earliest_switch(self, place: int) -> int:
+        """Where a switch for place may go: the lead, not across a hold, after earlier ones."""
+        hold = max((h for h in self._pauses.holds if h <= place), default=0)
+        return max(place - self._lead, self._sent, self._last_switch, hold)
+
+    def _pause_in(self, start: int, end: int) -> int | None:
+        """First frame in [start, end) that begins min_pause frames of quiet within it."""
+        run = 0
+        for index in range(start, end):
+            run = run + 1 if self._quiet[index] else 0
+            if run == self._min_pause:
+                return index - run + 1
+        return None
+
+    def _wait_from(self) -> int:
+        """First frame a stream must hold back: it may still get an earlier switch."""
+        total = len(self._quiet)
+        wait = total
+        for place, _, _ in self._placed:
+            wait = min(wait, self._earliest_switch(place))
+        next_pause = len(self._pauses.at) + 1
+        forming = self._pauses.forming_since(total)
+        if forming is not None and any(k == next_pause for k, _, _ in self._by_sentence):
+            wait = min(wait, max(forming, total - self._lead))
+        return wait
+
+    def _send_until(self, end: int) -> None:
+        while self._sent < end and self._held:
+            frame, eventpoint = self._held.popleft()
+            self._switch_at(self._sent)
+            tagged = dict(eventpoint)
+            tagged["emotion"] = self._face
+            self._sink(frame, tagged)
+            self._sent += 1
+
+    def _switch_at(self, index: int) -> None:
+        due = sorted(e for e in self._switches if e[0] <= index)
         if not due:
             return
-        self._timed = [e for e in self._timed if e[0] > index]
+        self._switches = [e for e in self._switches if e[0] > index]
         for _, _, change in due:
             label = self._resolve(change.emotion)
             if label is None:

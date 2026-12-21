@@ -40,6 +40,9 @@ def first_frame_of(faces, label):
     return faces.index(label)
 
 
+LEAD = 12  # FADE_S in frames: a switch starts this far ahead of its change
+
+
 class ParseFaceChangesTests(unittest.TestCase):
     def test_a_list_of_changes_is_parsed(self):
         changes = parse_face_changes([{"emotion": "Happy", "at_s": 1.5},
@@ -112,51 +115,85 @@ class StreamTimelineTests(unittest.TestCase):
         self.sink = Collector()
         self.timeline = FaceTimeline(self.sink, "happy", resolve)
 
-    def feed(self, *runs, hold_before=()):
-        """runs of (frame, count); the stream holds before each frame index in hold_before."""
+    def feed(self, *runs):
+        """Put runs of (frame, count)."""
         for frame, count in runs:
             for _ in range(count):
-                if len(self.sink.frames) in hold_before:
-                    self.timeline.hold(len(self.sink.frames))
                 self.timeline.put(frame, {"reply_id": "r1"})
 
-    def test_without_changes_every_frame_shows_the_base_face(self):
+    def test_without_changes_every_frame_shows_the_base_face_at_once(self):
         self.feed((LOUD, 10))
-        self.assertEqual(set(self.sink.faces), {"happy"})
+        self.assertEqual(self.sink.faces, ["happy"] * 10)
 
-    def test_frames_keep_their_events_and_are_passed_straight_through(self):
+    def test_frames_keep_their_events(self):
         self.timeline.put(LOUD, {"status": "start", "reply_id": "r1"})
         self.assertEqual(self.sink.frames[0][1],
                          {"status": "start", "reply_id": "r1", "emotion": "happy"})
 
-    def test_a_timed_change_applies_on_its_frame_and_lasts(self):
-        self.timeline.add(FaceChange("sad", at_s=0.1))
-        self.feed((LOUD, 20))
-        self.assertEqual(self.sink.faces, ["happy"] * 5 + ["sad"] * 15)
+    def test_a_switch_leads_its_change_so_the_fade_is_done_on_time(self):
+        self.timeline.add(FaceChange("sad", at_s=0.5))  # frame 25
+        self.feed((LOUD, 40))
+        self.assertEqual(self.sink.faces, ["happy"] * (25 - LEAD) + ["sad"] * (15 + LEAD))
 
-    def test_a_late_change_applies_on_the_next_frame(self):
+    def test_frames_within_the_lead_wait_until_the_change_is_reached(self):
+        self.timeline.add(FaceChange("sad", at_s=0.5))
+        self.feed((LOUD, 24))
+        self.assertEqual(len(self.sink.frames), 25 - LEAD)
+        self.feed((LOUD, 1))
+        self.assertEqual(len(self.sink.frames), 25)
+
+    def test_a_change_far_ahead_holds_nothing_back(self):
+        self.timeline.add(FaceChange("sad", at_s=10))
+        self.feed((LOUD, 20))
+        self.assertEqual(len(self.sink.frames), 20)
+
+    def test_the_fade_starts_in_a_pause_within_the_lead(self):
+        self.timeline.add(FaceChange("sad", at_s=0.5))
+        self.feed((LOUD, 20), (QUIET, 5), (LOUD, 10))
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 20)
+
+    def test_a_gap_shorter_than_a_pause_is_not_used(self):
+        self.timeline.add(FaceChange("sad", at_s=0.5))
+        self.feed((LOUD, 20), (QUIET, 2), (LOUD, 13))
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 25 - LEAD)
+
+    def test_a_change_inside_its_lead_already_switches_as_soon_as_it_can(self):
+        self.feed((LOUD, 20))
+        self.timeline.add(FaceChange("sad", at_s=0.5))
         self.feed((LOUD, 10))
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 20)
+
+    def test_a_late_change_switches_on_the_next_frame(self):
+        self.feed((LOUD, 30))
         self.timeline.add(FaceChange("sad", at_s=0.0))
         self.feed((LOUD, 1))
         self.assertEqual(self.sink.faces[-2:], ["happy", "sad"])
 
-    def test_of_changes_on_the_same_frame_the_last_given_wins(self):
-        self.timeline.add(FaceChange("sad", at_s=0.1))
-        self.timeline.add(FaceChange("laughing", at_s=0.1))
-        self.feed((LOUD, 10))
-        self.assertEqual(self.sink.faces[5], "laughing")
+    def test_of_changes_in_the_same_place_the_last_given_wins(self):
+        self.timeline.add(FaceChange("sad", at_s=0.5))
+        self.timeline.add(FaceChange("laughing", at_s=0.5))
+        self.feed((LOUD, 30))
+        self.assertNotIn("sad", self.sink.faces)
+        self.assertEqual(first_frame_of(self.sink.faces, "laughing"), 25 - LEAD)
 
     def test_changes_apply_in_time_order_whatever_order_they_came_in(self):
-        self.timeline.add(FaceChange("sad", at_s=0.2))
-        self.timeline.add(FaceChange("laughing", at_s=0.1))
-        self.feed((LOUD, 20))
-        self.assertEqual(self.sink.faces[5], "laughing")
-        self.assertEqual(self.sink.faces[10], "sad")
+        self.timeline.add(FaceChange("sad", at_s=1.0))
+        self.timeline.add(FaceChange("laughing", at_s=0.5))
+        self.feed((LOUD, 60))
+        self.assertEqual(first_frame_of(self.sink.faces, "laughing"), 25 - LEAD)
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 50 - LEAD)
+
+    def test_a_switch_never_comes_before_an_earlier_one(self):
+        self.timeline.add(FaceChange("sad", at_s=0.5))
+        self.timeline.add(FaceChange("laughing", at_s=0.54))
+        self.feed((LOUD, 20), (QUIET, 3), (LOUD, 20))
+        # sad switches at the pause (20); laughing's lead would reach back to 15
+        self.assertEqual(first_frame_of(self.sink.faces, "laughing"), 20)
 
     def test_a_face_that_cannot_show_is_skipped_and_the_face_stays(self):
         self.timeline.add(FaceChange("sad", at_s=0.0))
-        self.timeline.add(FaceChange("smirk", at_s=0.1))
-        self.feed((LOUD, 10))
+        self.timeline.add(FaceChange("smirk", at_s=0.5))
+        self.feed((LOUD, 30))
         self.assertEqual(set(self.sink.faces), {"sad"})
         self.assertIn("smirk (no set to show)", self.timeline.summary())
 
@@ -166,59 +203,83 @@ class StreamTimelineTests(unittest.TestCase):
         timeline.add(FaceChange("sad", at_s=3))
         self.assertEqual(asked, ["sad"])
 
-    def test_a_change_by_sentence_applies_where_the_next_sentence_starts(self):
+    def test_a_change_by_sentence_fades_in_within_the_pause(self):
+        # quiet 10-24 makes a pause placed at 25; its lead, 13-24, is all quiet
         self.timeline.add(FaceChange("sad", sentence=1))
         self.feed((LOUD, 10), (QUIET, 15), (LOUD, 10))
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 25)
+        self.assertEqual(self.sink.faces, ["happy"] * (25 - LEAD) + ["sad"] * (10 + LEAD))
 
-    def test_a_shorter_quiet_is_not_a_break(self):
+    def test_a_shorter_quiet_is_not_a_pause_and_holds_nothing_for_long(self):
         self.timeline.add(FaceChange("sad", sentence=1))
-        self.feed((LOUD, 10), (QUIET, 14), (LOUD, 10))
+        self.feed((LOUD, 10), (QUIET, 14), (LOUD, 1))
+        self.assertEqual(len(self.sink.frames), 25)
         self.assertNotIn("sad", self.sink.faces)
         self.assertIn("the reply has 0 breaks, not 1", self.timeline.summary())
 
-    def test_quiet_before_the_first_sound_is_not_a_break(self):
+    def test_quiet_before_the_first_sound_is_not_a_pause(self):
         self.timeline.add(FaceChange("sad", sentence=1))
         self.feed((QUIET, 30), (LOUD, 10))
         self.assertNotIn("sad", self.sink.faces)
 
-    def test_the_kth_break_takes_the_kth_sentence(self):
+    def test_the_kth_pause_takes_the_kth_sentence(self):
         self.timeline.add(FaceChange("sad", sentence=1))
         self.timeline.add(FaceChange("laughing", sentence=2))
+        # pauses placed at 20 (quiet 5-19) and 40 (quiet 25-44, long enough at 39)
         self.feed((LOUD, 5), (QUIET, 15), (LOUD, 5), (QUIET, 20), (LOUD, 5))
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 20)
-        self.assertEqual(first_frame_of(self.sink.faces, "laughing"), 45)
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 20 - LEAD)
+        self.assertEqual(first_frame_of(self.sink.faces, "laughing"), 40 - LEAD)
 
-    def test_a_hold_announced_ahead_of_its_frame_is_a_break_there(self):
+    def test_a_hold_is_a_pause_and_switches_where_the_audio_resumes(self):
+        self.timeline.add(FaceChange("sad", sentence=1))
+        self.feed((LOUD, 10))
+        self.timeline.hold(10)
+        self.feed((LOUD, 10))
+        self.assertEqual(self.sink.faces, ["happy"] * 10 + ["sad"] * 10)
+
+    def test_a_hold_announced_ahead_of_its_frame_holds_nothing_back(self):
         self.timeline.add(FaceChange("sad", sentence=1))
         self.feed((LOUD, 8))
         self.timeline.hold(10)  # frames 8 and 9 were still in the feeder's buffer
-        self.timeline.hold(10)  # a repeated hold is the same break
+        self.timeline.hold(10)  # a repeated hold is the same pause
+        self.feed((LOUD, 2))
+        self.assertEqual(len(self.sink.frames), 10)
         self.feed((LOUD, 10))
         self.assertEqual(first_frame_of(self.sink.faces, "sad"), 10)
 
-    def test_a_hold_is_a_break_even_without_quiet(self):
-        self.timeline.add(FaceChange("sad", sentence=1))
-        self.feed((LOUD, 10), (LOUD, 10), hold_before={10})
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 10)
+    def test_a_hold_sends_the_frames_waiting_and_no_switch_crosses_it(self):
+        self.timeline.add(FaceChange("sad", at_s=0.5))
+        self.feed((LOUD, 20))
+        self.timeline.hold(20)
+        self.assertEqual(self.sink.faces, ["happy"] * 20)
+        self.feed((LOUD, 10))
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 20)
 
-    def test_quiet_then_a_hold_is_one_break(self):
+    def test_a_pause_before_a_hold_is_not_used_for_a_change_after_it(self):
+        self.timeline.add(FaceChange("sad", at_s=0.7))  # frame 35
+        self.feed((LOUD, 10), (QUIET, 20))  # a pause, counted at 25
+        self.timeline.hold(30)
+        self.feed((LOUD, 10))
+        self.assertEqual(self.sink.faces, ["happy"] * 30 + ["sad"] * 10)
+
+    def test_quiet_then_a_hold_is_one_pause(self):
         self.timeline.add(FaceChange("sad", sentence=1))
         self.timeline.add(FaceChange("laughing", sentence=2))
-        self.feed((LOUD, 10), (QUIET, 20), (LOUD, 10), hold_before={30})
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 30)
+        self.feed((LOUD, 10), (QUIET, 20))
+        self.timeline.hold(30)
+        self.feed((LOUD, 10))
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 25 - LEAD)
         self.assertNotIn("laughing", self.sink.faces)
 
-    def test_a_change_for_a_sentence_already_heard_applies_on_the_next_frame(self):
+    def test_a_change_for_a_pause_already_heard_switches_on_the_next_frame(self):
         self.feed((LOUD, 5), (QUIET, 15), (LOUD, 5))
         self.timeline.add(FaceChange("sad", sentence=1))
         self.feed((LOUD, 1))
         self.assertEqual(self.sink.faces[-2:], ["happy", "sad"])
 
     def test_at_s_wins_over_sentence(self):
-        self.timeline.add(FaceChange("sad", at_s=0.04, sentence=1))
+        self.timeline.add(FaceChange("sad", at_s=0.3, sentence=1))
         self.feed((LOUD, 5), (QUIET, 15), (LOUD, 5))
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 2)
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 5)  # the pause in its lead
 
     def test_a_share_alone_is_dropped_on_a_stream(self):
         self.timeline.add(FaceChange("sad", share=0.5))
@@ -226,13 +287,21 @@ class StreamTimelineTests(unittest.TestCase):
         self.assertNotIn("sad", self.sink.faces)
         self.assertIn("sad (a stream has no length", self.timeline.summary())
 
+    def test_the_end_sends_every_frame_waiting(self):
+        self.timeline.add(FaceChange("sad", at_s=0.5))
+        self.feed((LOUD, 19))
+        self.timeline.put(LOUD, {"status": "end"})
+        self.assertEqual(self.sink.faces, ["happy"] * 20)
+        self.assertIn("sad (past the end of the reply)", self.timeline.summary())
+
     def test_the_summary_lists_faces_and_unused_changes(self):
-        self.timeline.add(FaceChange("sad", at_s=0.1))
+        self.timeline.add(FaceChange("sad", at_s=0.3))
         self.timeline.add(FaceChange("laughing", at_s=5.0))
         self.timeline.add(FaceChange("neutral", sentence=3))
-        self.feed((LOUD, 10))
+        self.feed((LOUD, 30))
+        self.timeline.flush()
         self.assertEqual(self.timeline.summary(),
-                         "face happy, sad at 0.10 s; skipped laughing (past the end of the "
+                         "face happy, sad at 0.06 s; skipped laughing (past the end of the "
                          "reply); neutral (the reply has 0 breaks, not 3)")
 
     def test_the_change_count_includes_skipped_ones(self):
@@ -265,46 +334,56 @@ class BatchTimelineTests(unittest.TestCase):
         self.timeline.flush()
         self.assertEqual(len(self.sink.frames), 1)
 
-    def test_a_share_snaps_to_the_nearest_break(self):
-        # 100 frames, a break at 60; half way is frame 50, 0.2 s from it
+    def test_a_share_goes_to_the_nearest_pause_and_fades_in_within_it(self):
+        # 100 frames, quiet 40-59: a pause placed at 55, 0.1 s from half way
         self.timeline.add(FaceChange("sad", share=0.5))
         self.upload((LOUD, 40), (QUIET, 20), (LOUD, 40))
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 60)
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 55 - LEAD)
 
-    def test_a_share_with_no_break_near_stays_at_its_point(self):
-        # 200 frames, the only break at 160, more than 1 s from frame 100
+    def test_a_share_with_no_pause_near_stays_at_its_point(self):
+        # 200 frames, the only pause placed at 155, more than 1 s from frame 100
         self.timeline.add(FaceChange("sad", share=0.5))
         self.upload((LOUD, 140), (QUIET, 20), (LOUD, 40))
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 100)
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 100 - LEAD)
 
     def test_a_snapped_change_never_lands_before_the_one_before_it(self):
-        # 150 frames, breaks at 40 and 100. sad (point 90) snaps to 100. laughing's point, 66,
-        # is nearer the break at 40, but that is before sad: it takes 100 too, and wins there.
+        # 150 frames, pauses placed at 35 and 95. sad (point 90) goes to 95. laughing's
+        # point, 66, is nearer 35, but that is before sad: it takes 95 too, and wins there.
         self.timeline.add(FaceChange("sad", share=0.6))
         self.timeline.add(FaceChange("laughing", share=0.44))
         self.upload((LOUD, 20), (QUIET, 20), (LOUD, 40), (QUIET, 20), (LOUD, 50))
-        self.assertEqual(self.sink.faces, ["happy"] * 100 + ["laughing"] * 50)
+        self.assertEqual(self.sink.faces, ["happy"] * (95 - LEAD) + ["laughing"] * (55 + LEAD))
 
-    def test_a_share_of_one_lands_on_the_last_frame(self):
+    def test_a_share_of_one_aims_at_the_last_frame(self):
         self.timeline.add(FaceChange("sad", share=1.0))
-        self.upload((LOUD, 10))
-        self.assertEqual(self.sink.faces[-2:], ["happy", "sad"])
+        self.upload((LOUD, 30))
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 29 - LEAD)
 
-    def test_a_sentence_takes_the_kth_break_of_the_clip(self):
+    def test_a_sentence_takes_the_kth_pause_of_the_clip(self):
         self.timeline.add(FaceChange("sad", sentence=2))
         self.upload((LOUD, 10), (QUIET, 15), (LOUD, 10), (QUIET, 15), (LOUD, 10))
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 50)
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 50 - LEAD)
 
-    def test_a_sentence_past_the_last_break_is_skipped(self):
+    def test_a_pause_the_clip_ends_in_is_not_counted(self):
         self.timeline.add(FaceChange("sad", sentence=2))
-        self.upload((LOUD, 10), (QUIET, 15), (LOUD, 10))
+        self.upload((LOUD, 10), (QUIET, 15), (LOUD, 10), (QUIET, 20))
         self.assertNotIn("sad", self.sink.faces)
         self.assertIn("sad (the clip has 1 breaks)", self.timeline.summary())
 
+    def test_a_hold_does_not_send_an_upload_early(self):
+        self.timeline.put(LOUD, {})
+        self.timeline.hold(1)
+        self.assertEqual(self.sink.frames, [])
+
     def test_timed_changes_apply_as_on_a_stream(self):
-        self.timeline.add(FaceChange("sad", at_s=0.1, share=0.9))
-        self.upload((LOUD, 20))
-        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 5)
+        self.timeline.add(FaceChange("sad", at_s=0.5, share=0.9))
+        self.upload((LOUD, 40))
+        self.assertEqual(first_frame_of(self.sink.faces, "sad"), 25 - LEAD)
+
+    def test_a_change_at_the_start_shows_from_the_first_frame(self):
+        self.timeline.add(FaceChange("sad", at_s=0.0))
+        self.upload((LOUD, 5))
+        self.assertEqual(self.sink.faces, ["sad"] * 5)
 
 
 class SettingsTests(unittest.TestCase):
@@ -319,7 +398,7 @@ class SettingsTests(unittest.TestCase):
         timeline.add(FaceChange("sad", sentence=1))
         for frame in [LOUD] * 5 + [QUIET] * 5 + [LOUD] * 5:
             timeline.put(frame, {})
-        self.assertEqual(sink.faces.index("sad"), 10)
+        self.assertEqual(sink.faces.index("sad"), 5)  # the pause starts at 5, inside the lead
 
 
 if __name__ == "__main__":

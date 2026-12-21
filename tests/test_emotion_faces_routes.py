@@ -4,6 +4,7 @@ Requests without faces, servers without the switch and sessions without emotions
 before: the existing route tests (no face_switch in their app) cover that path in full.
 """
 
+import asyncio
 import io
 import json
 import warnings
@@ -89,6 +90,7 @@ class FacesTestCase(AioHTTPTestCase):
         app.router.add_post("/humanaudio", routes.humanaudio)
         app.router.add_get("/stream_audio", routes.stream_audio)
         app.router.add_post("/set_emotion", routes.set_emotion)
+        app.router.add_post("/interrupt_talk", routes.interrupt_talk)
         app.router.add_get("/api/admin/emotion_faces", routes.admin_emotion_faces)
         app.router.add_post("/api/admin/emotion_faces", routes.admin_emotion_faces)
         return app
@@ -126,9 +128,10 @@ class HumanaudioFacesTests(FacesTestCase):
         with self.assertLogs(level="INFO") as logs:
             body = await self.upload([{"emotion": "sad", "at_s": 0.5}])
         self.assertEqual(body["code"], 0)
-        self.assertEqual(faces_of(session), ["happy"] * 25 + ["sad"] * 25)
+        # the switch leads the change by the 0.24 s cross-fade
+        self.assertEqual(faces_of(session), ["happy"] * 13 + ["sad"] * 37)
         self.assertEqual(session.frames[-1][1]["status"], "end")
-        self.assertTrue(any("humanaudio face happy, sad at 0.50 s" in line
+        self.assertTrue(any("humanaudio face happy, sad at 0.26 s" in line
                             for line in logs.output))
 
     async def test_without_faces_the_upload_is_unchanged(self):
@@ -158,7 +161,7 @@ class HumanaudioFacesTests(FacesTestCase):
         await self.set_emotion(emotion="happy", faces=[{"emotion": "sad", "at_s": 0.5}])
         await self.upload(emotion=None)
         await self.upload(emotion=None)
-        self.assertEqual(faces_of(session)[:50], ["happy"] * 25 + ["sad"] * 25)
+        self.assertEqual(faces_of(session)[:50], ["happy"] * 13 + ["sad"] * 37)
         self.assertEqual(set(faces_of(session)[50:]), {"neutral"})
 
     async def test_the_uploads_own_faces_win_over_pending_ones(self):
@@ -232,6 +235,14 @@ class StreamCase(FacesTestCase):
         msg = await ws.receive(timeout=2)
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
 
+    async def wait_for(self, condition):
+        """Wait (at most 2 s) for the server to act on a message that gets no answer."""
+        for _ in range(200):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("condition not met within 2 s")
+
     async def face(self, ws, **change):
         await ws.send_str(json.dumps({"type": "face", **change}))
 
@@ -245,8 +256,8 @@ class StreamFacesTests(StreamCase):
         with self.assertLogs(level="INFO") as logs:
             await ws.send_bytes(LOUD_FRAME * 40)
             await self.finish(ws)
-        self.assertEqual(faces_of(session), ["happy"] * 20 + ["sad"] * 20)
-        self.assertTrue(any("stream_audio reply r1 face happy, sad at 0.40 s" in line
+        self.assertEqual(faces_of(session), ["happy"] * 8 + ["sad"] * 32)
+        self.assertTrue(any("stream_audio reply r1 face happy, sad at 0.16 s" in line
                             for line in logs.output))
 
     async def test_a_change_by_sentence_waits_for_the_hold(self):
@@ -259,6 +270,19 @@ class StreamFacesTests(StreamCase):
         await ws.send_bytes(LOUD_FRAME * 20)
         await self.finish(ws)
         self.assertEqual(faces_of(session), ["happy"] * 20 + ["sad"] * 20)
+
+    async def test_interrupt_drops_the_frames_held_for_a_switch(self):
+        session = self.use_session(StreamSession())
+        session.emotion = happy_and_sad()
+        ws = await self.open()
+        await self.face(ws, emotion="sad", at_s=1.0)  # frames 38-49 wait for frame 50
+        await ws.send_bytes(LOUD_FRAME * 45)
+        await self.wait_for(lambda: len(session.frames) == 38)
+        await self.client.post("/interrupt_talk", data=json.dumps({"sessionid": "s1"}))
+        msg = await ws.receive(timeout=2)
+        self.assertEqual(msg.type, aiohttp.WSMsgType.TEXT)  # {"type": "cancelled"}
+        await ws.close()
+        self.assertEqual(len(session.frames), 38)
 
     async def test_a_bad_face_message_is_ignored_and_the_stream_goes_on(self):
         session = self.use_session(StreamSession())
@@ -275,11 +299,11 @@ class StreamFacesTests(StreamCase):
     async def test_pending_faces_apply_to_the_next_stream(self):
         session = self.use_session(StreamSession())
         session.emotion = happy_and_sad()
-        await self.set_emotion(emotion="happy", faces=[{"emotion": "sad", "at_s": 0.2}])
+        await self.set_emotion(emotion="happy", faces=[{"emotion": "sad", "at_s": 0.5}])
         ws = await self.open(emotion="")
-        await ws.send_bytes(LOUD_FRAME * 20)
+        await ws.send_bytes(LOUD_FRAME * 40)
         await self.finish(ws)
-        self.assertEqual(faces_of(session), ["happy"] * 10 + ["sad"] * 10)
+        self.assertEqual(faces_of(session), ["happy"] * 13 + ["sad"] * 27)
 
 
 class StreamSwitchedOffTests(StreamCase):
