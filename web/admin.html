@@ -225,6 +225,13 @@
                             </tbody>
                         </table>
                     </div>
+                    <div class="mt-3 pt-3 border-top">
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" role="switch" id="emotionFacesSwitch" disabled>
+                            <label class="form-check-label" for="emotionFacesSwitch">表情变化（回复中脸部跟随情绪变化）</label>
+                        </div>
+                        <div class="small text-muted mt-1" id="emotionFacesStatus">加载中...</div>
+                    </div>
                 </div>
             </div>
 
@@ -377,11 +384,61 @@
             });
         }
 
+        // Messages go in with .text(): they come from the server.
+        function renderEmotionFaces(state) {
+            $('#emotionFacesSwitch').prop('checked', state.enabled)
+                .prop('disabled', state.unavailable !== null);
+            $('#emotionFacesStatus').text(state.unavailable
+                ? '不可用：' + state.unavailable
+                : (state.enabled ? '开启' : '关闭'));
+        }
+
+        async function fetchEmotionFaces() {
+            try {
+                const response = await fetch('/api/admin/emotion_faces');
+                const result = await response.json();
+                if (result.code === 0) {
+                    renderEmotionFaces(result.data);
+                } else {
+                    $('#emotionFacesSwitch').prop('disabled', true);
+                    $('#emotionFacesStatus').text(result.msg);
+                }
+            } catch (err) {
+                $('#emotionFacesSwitch').prop('disabled', true);
+                $('#emotionFacesStatus').text('无法连接服务器');
+            }
+        }
+
+        async function setEmotionFaces(enabled) {
+            $('#emotionFacesSwitch').prop('disabled', true);
+            $('#emotionFacesStatus').text('切换中...');
+            let error = null;
+            try {
+                const response = await fetch('/api/admin/emotion_faces', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: enabled })
+                });
+                const result = await response.json();
+                if (result.code !== 0) {
+                    error = result.msg;
+                }
+            } catch (err) {
+                error = '无法连接服务器';
+            }
+            await fetchEmotionFaces();
+            if (error !== null) {
+                $('#emotionFacesStatus').text(error);
+            }
+        }
+
+        $(document).on('change', '#emotionFacesSwitch', (e) => setEmotionFaces(e.target.checked));
+
         function refreshData() {
             const icon = $('.bi-arrow-clockwise');
             icon.addClass('spin');
 
-            Promise.all([fetchConfig(), fetchSessions()]).finally(() => {
+            Promise.all([fetchConfig(), fetchSessions(), fetchEmotionFaces()]).finally(() => {
                 setTimeout(() => icon.removeClass('spin'), 500);
             });
         }
@@ -391,7 +448,7 @@
         $(document).ready(() => {
             fetchConfig();
             fetchSessions();
-
+            fetchEmotionFaces();
             setInterval(fetchSessions, 5000);
         });
     </script>

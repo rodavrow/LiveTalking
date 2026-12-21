@@ -57,6 +57,9 @@ def validate_emotion_opts(opt) -> str | None:
         return f"emotion_labels must be a comma-separated string, got {opt.emotion_labels!r}"
     if not opt.emotion_ttl_s > 0:
         return f"emotion_ttl_s must be greater than 0, got {opt.emotion_ttl_s!r}"
+    break_s = opt.emotion_faces_break_s
+    if not break_s > 0 or abs(break_s * 50 - round(break_s * 50)) > 1e-6:
+        return f"emotion_faces_break_s must be a positive multiple of 0.02, got {break_s!r}"
     return None
 
 
@@ -100,6 +103,12 @@ def parse_args():
                         help="comma-separated emotion labels; neutral is always added")
     parser.add_argument('--emotion_ttl_s', type=float, default=30,
                         help="seconds a /set_emotion stays pending before it expires")
+    parser.add_argument('--emotion_faces_enabled', type=parse_bool, default=True,
+                        help="at start, apply the face changes a reply asks for "
+                             "(the admin page switches it later)")
+    parser.add_argument('--emotion_faces_break_s', type=float, default=0.3,
+                        help="seconds of quiet that count as a break between sentences, "
+                             "for face changes placed by sentence")
 
     # ─── TTS ───────────────────────────────────────────────────────────
     parser.add_argument('--tts', type=str, default='edgetts',

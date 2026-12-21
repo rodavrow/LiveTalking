@@ -135,7 +135,9 @@ class BaseAvatar:
         if hasattr(self, 'asr'):
             self.asr.put_audio_frame(audio_chunk, datainfo)
 
-    def put_audio_file(self, filebyte, datainfo:dict={}): 
+    def put_audio_file(self, filebyte, datainfo:dict={}, sink=None):
+        """Decode an uploaded clip and feed it as 20 ms frames, to sink if given."""
+        put = sink if sink is not None else self.put_audio_frame
         input_stream = BytesIO(filebyte)
         stream = self.__create_bytes_stream(input_stream)
         streamlen = stream.shape[0]
@@ -149,7 +151,7 @@ class BaseAvatar:
             if streamlen - self.chunk < self.chunk:
                 eventpoint = {'status': 'end'}
             eventpoint.update(**datainfo) 
-            self.put_audio_frame(stream[idx:idx+self.chunk], eventpoint)
+            put(stream[idx:idx+self.chunk], eventpoint)
             streamlen -= self.chunk
             idx += self.chunk
 

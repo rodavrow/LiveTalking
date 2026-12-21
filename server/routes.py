@@ -8,6 +8,7 @@ import threading
 from aiohttp import web
 
 from avatars.emotion import resolve_label
+from avatars.face_timeline import FaceTimeline, parse_face_change, parse_face_changes
 from server import reply_stream
 from server.reply_stream import ReplyFeeder, reply_state_for, valid_reply_id
 from utils.logger import logger
@@ -61,9 +62,38 @@ def _get_humanaudio_lock(avatar_session):
     return lock
 
 
-def _put_audio_file_serialized(avatar_session, filebytes, datainfo):
+def _put_audio_file_serialized(avatar_session, filebytes, datainfo, timeline=None):
     with _get_humanaudio_lock(avatar_session):
-        avatar_session.put_audio_file(filebytes, datainfo)
+        if timeline is None:
+            avatar_session.put_audio_file(filebytes, datainfo)
+            return
+        avatar_session.put_audio_file(filebytes, datainfo, sink=timeline.put)
+        timeline.flush()  # a clip shorter than one frame never sends 'end'
+
+
+def _faces_or_none(raw, where: str):
+    """Parsed face changes, or None with a warning: bad faces must never cost a reply."""
+    try:
+        return parse_face_changes(raw)
+    except ValueError as e:
+        logger.warning('%s: faces ignored: %s', where, e)
+        return None
+
+
+def _face_timeline(app, avatar_session, base, changes, sink, batch):
+    """A FaceTimeline for a reply, or None when face changes are off for it."""
+    switch = app.get('face_switch')
+    if switch is None or not switch.enabled or avatar_session.emotion is None:
+        if changes:
+            logger.info('face changes off on this %s, %d ignored',
+                        'session' if switch is not None and switch.enabled else 'server',
+                        len(changes))
+        return None
+    timeline = FaceTimeline(sink, base, avatar_session.emotion.face_label,
+                            break_s=app['opt'].emotion_faces_break_s, batch=batch)
+    for change in changes:
+        timeline.add(change)
+    return timeline
 
 
 def _interrupt(avatar_session):
@@ -137,16 +167,20 @@ async def stream_audio(request):
         return _stream_refusal(409, "another reply is open on this session")
 
     feeder = None
+    timeline = None
     ended = False
     try:
         await ws.prepare(request)
         datainfo = {'reply_id': reply_id}
         if avatar_session.emotion is not None:
             # after prepare, so a failed upgrade does not use up the pending emotion
-            datainfo['emotion'] = avatar_session.emotion.emotion_for_upload(
+            datainfo['emotion'], faces = avatar_session.emotion.upload_tags(
                 request.query.get('emotion'))
-        feeder = ReplyFeeder(avatar_session.put_audio_frame, datainfo,
-                             allowed=lambda: state.is_feeding(reply_id))
+            # made even with no pending faces: the reply's own may still come as messages
+            timeline = _face_timeline(request.app, avatar_session, datainfo['emotion'], faces,
+                                      avatar_session.put_audio_frame, batch=False)
+        sink = timeline.put if timeline is not None else avatar_session.put_audio_frame
+        feeder = ReplyFeeder(sink, datainfo, allowed=lambda: state.is_feeding(reply_id))
         if not closer.requested:  # an interrupt during the upgrade gets "cancelled" instead
             await ws.send_json({"type": "ready", "reply_id": reply_id})
             logger.info('stream_audio reply %s open on session %s', reply_id, sessionid)
@@ -174,7 +208,12 @@ async def stream_audio(request):
                     if not state.holding():
                         logger.info('stream_audio reply %s holding', reply_id)
                     feeder.hold()
+                    if timeline is not None:
+                        timeline.hold(feeder.received_frames)
                     state.set_holding(reply_id)
+                    continue
+                if kind == 'face':
+                    _add_stream_face(timeline, reply_id, msg.data)
                     continue
                 logger.warning('stream_audio reply %s: ignored text message', reply_id)
             else:
@@ -199,6 +238,8 @@ async def stream_audio(request):
                 feeder.messages, _fmt_s(feeder.first_chunk_s), _fmt_s(feeder.released_s),
                 feeder.fed_frames * reply_stream.FRAME_S,
                 ', stream starts with a WAV header' if feeder.wav_header else '')
+        if timeline is not None and timeline.changes:
+            logger.info('stream_audio reply %s %s', reply_id, timeline.summary())
         if closer.requested:
             await closer.wait()
         else:
@@ -209,6 +250,17 @@ async def stream_audio(request):
     if not ws.prepared:
         return _stream_refusal(500, "stream setup failed")
     return ws
+
+
+def _add_stream_face(timeline, reply_id, text):
+    """A {"type":"face"} message: one more change for the reply; a bad one is only logged."""
+    if timeline is None:
+        logger.info('stream_audio reply %s: face change ignored, face changes are off', reply_id)
+        return
+    try:
+        timeline.add(parse_face_change(json.loads(text)))
+    except ValueError as e:
+        logger.warning('stream_audio reply %s: face change ignored: %s', reply_id, e)
 
 
 def _fmt_s(seconds):
@@ -314,14 +366,27 @@ async def humanaudio(request):
             if not valid_reply_id(str(reply_id)):
                 return json_error("reply_id must be 1-64 chars of A-Z a-z 0-9 _ . : -")
             datainfo['reply_id'] = str(reply_id)
+        timeline = None
         if avatar_session.emotion is not None:
             emotion = form.get('emotion')
-            datainfo['emotion'] = avatar_session.emotion.emotion_for_upload(
+            datainfo['emotion'], faces = avatar_session.emotion.upload_tags(
                 str(emotion) if emotion is not None else None)
+            field = form.get('faces')
+            if field is not None:  # the request's own faces win, a bad list means none
+                faces = _faces_or_none(str(field), 'humanaudio') or ()
+            if faces:
+                timeline = _face_timeline(request.app, avatar_session, datainfo['emotion'], faces,
+                                          lambda frame, eventpoint: avatar_session.put_audio_frame(
+                                              frame, eventpoint),
+                                          batch=True)
         # 解码/重采样耗时与音频时长相关，放到默认线程池执行，避免阻塞事件循环；
         # 同一会话串行、跨会话并行
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, _put_audio_file_serialized, avatar_session, filebytes, datainfo)
+        await loop.run_in_executor(None, _put_audio_file_serialized, avatar_session, filebytes,
+                                   datainfo, timeline)
+        if timeline is not None:
+            logger.info('humanaudio %s%s', timeline.summary(),
+                        f" (reply {datainfo['reply_id']})" if 'reply_id' in datainfo else '')
         return json_ok()
     except Exception as e:
         logger.exception('humanaudio exception:')
@@ -353,12 +418,19 @@ async def set_emotion(request):
         emotion = params.get('emotion')
         resolved = resolve_label(str(emotion) if emotion is not None else None,
                                  request.app['opt'].emotion_labels_parsed)
+        faces = ()
+        if 'faces' in params:  # a bad list is ignored: the emotion is still set
+            faces = _faces_or_none(params['faces'], 'set_emotion') or ()
         count = 0
         for session in targets:
             if session.emotion is not None:
-                session.emotion.set_pending(resolved)
+                # the face changes wait with the emotion for the next upload or stream
+                session.emotion.set_pending(resolved, faces)
                 count += 1
-        return json_ok({"emotion": resolved, "sessions": count})
+        data = {"emotion": resolved, "sessions": count}
+        if 'faces' in params:  # callers that send no faces get the same answer as before
+            data["faces"] = len(faces)
+        return json_ok(data)
     except Exception as e:
         logger.exception('set_emotion exception:')
         return json_error(str(e))
@@ -543,6 +615,26 @@ async def admin_config(request):
         return json_error(str(e))
 
 
+async def admin_emotion_faces(request):
+    """Admin: GET the face changes switch; POST {"enabled": true|false} to change it."""
+    switch = request.app.get('face_switch')
+    if switch is None:
+        return json_error("face changes are not set up on this server")
+    if request.method == 'GET':
+        return json_ok(data=switch.state())
+    try:
+        params = await request.json()
+    except ValueError:
+        return json_error("invalid json")
+    enabled = params.get('enabled') if isinstance(params, dict) else None
+    if not isinstance(enabled, bool):
+        return json_error("enabled must be true or false")
+    state = switch.set_enabled(enabled)
+    if enabled and not state['enabled']:
+        return json_error(f"face changes stay off: {state['unavailable']}")
+    return json_ok(data=state)
+
+
 async def admin_sessions(request):
     """Admin: 获取活跃的会话及其配置"""
     try:
@@ -601,6 +693,8 @@ def setup_routes(app):
     app.router.add_post("/is_speaking", is_speaking)
     app.router.add_get("/api/admin/config", admin_config)
     app.router.add_get("/api/admin/sessions", admin_sessions)
+    app.router.add_get("/api/admin/emotion_faces", admin_emotion_faces)
+    app.router.add_post("/api/admin/emotion_faces", admin_emotion_faces)
     app.router.add_get('/sse', sse_handler)
 
     # ── Local ASR endpoint (SenseVoice/FunASR) ── Issue #604 ──

@@ -42,6 +42,7 @@ import registry
 from server.routes import setup_routes
 from server.rtc_manager import RTCManager
 from server.session_manager import session_manager
+from avatars.face_timeline import FaceSwitch
 from avatars.emotion import (EmotionConfig, EmotionController, EmotionSetStore,
                              choose_custom, read_avatar_config)
 
@@ -201,6 +202,10 @@ def main():
     appasync["opt"] = opt
     appasync["rtc_manager"] = rtc_manager
     appasync["recordings"] = make_recording_store(opt)
+    # off: replies keep the face they start with, as before face changes existed
+    appasync["face_switch"] = FaceSwitch(
+        opt.emotion_faces_enabled,
+        unavailable=None if emotion_store is not None else "needs model wav2lip with emotion_enabled")
 
     appasync.on_shutdown.append(on_shutdown)
     appasync.router.add_post("/offer", offer)
