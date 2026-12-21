@@ -1,4 +1,5 @@
 import unittest
+from typing import Literal
 
 from avatars.emotion import (
     NEUTRAL,
@@ -6,6 +7,7 @@ from avatars.emotion import (
     EmotionController,
     EmotionSetStore,
 )
+from avatars.face_timeline import FaceChange
 from utils.logger import logger
 from test_emotion_store import Capture, FakeLoader, make_set
 
@@ -26,7 +28,8 @@ class SteppingClock:
         return value
 
 
-def make_controller(preload=False, store="default", clock=None, ready=True):
+def make_controller(preload=False, store: EmotionSetStore | None | Literal["default"] = "default",
+                    clock=None, ready=True):
     capture = Capture()
     loader = FakeLoader()
     if store == "default":
@@ -37,6 +40,53 @@ def make_controller(preload=False, store="default", clock=None, ready=True):
     if store is not None and ready:
         store.preload(["h", "s"], NEUTRAL_SET)
     return controller, store, capture
+
+
+class FaceLabelTests(unittest.TestCase):
+    def test_a_label_with_a_ready_set_shows(self):
+        c, _, _ = make_controller()
+        self.assertEqual(c.face_label("sad"), "sad")
+
+    def test_neutral_always_shows(self):
+        c, _, _ = make_controller(store=None)
+        self.assertEqual(c.face_label(NEUTRAL), NEUTRAL)
+
+    def test_unknown_labels_and_labels_without_a_set_do_not_show(self):
+        c, _, _ = make_controller()
+        for name in ("bogus", "angry", "Sad"):
+            with self.subTest(name=name):
+                self.assertIsNone(c.face_label(name))
+
+    def test_a_set_still_loading_does_not_show_yet_and_starts_loading(self):
+        c, _, capture = make_controller(preload=False, ready=False)
+        self.assertIsNone(c.face_label("sad"))
+        capture.fns[0]()
+        self.assertEqual(c.face_label("sad"), "sad")
+
+    def test_without_a_store_nothing_but_neutral_shows(self):
+        c, _, _ = make_controller(store=None)
+        self.assertIsNone(c.face_label("sad"))
+
+
+class UploadTagsTests(unittest.TestCase):
+    def test_pending_faces_come_with_the_label_and_are_used_up(self):
+        c, _, _ = make_controller()
+        faces = (FaceChange("sad", at_s=1.0),)
+        c.set_pending("happy", faces)
+        self.assertEqual(c.upload_tags(None), ("happy", faces))
+        self.assertEqual(c.upload_tags(None), (NEUTRAL, ()))
+
+    def test_an_emotion_field_still_gets_the_pending_faces(self):
+        c, _, _ = make_controller()
+        faces = (FaceChange("sad", at_s=1.0),)
+        c.set_pending("happy", faces)
+        self.assertEqual(c.upload_tags("sad"), ("sad", faces))
+
+    def test_without_a_store_pending_is_left_alone(self):
+        c, _, _ = make_controller(store=None)
+        c.set_pending("happy", (FaceChange("sad", at_s=1.0),))
+        self.assertEqual(c.upload_tags(None), (NEUTRAL, ()))
+        self.assertEqual(c.pending_name, "happy")
 
 
 class EmotionControllerTest(unittest.TestCase):

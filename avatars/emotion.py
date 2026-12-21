@@ -9,6 +9,7 @@ from typing import Literal
 
 import numpy as np
 
+from avatars.face_timeline import FaceChange
 from utils.logger import logger
 
 NEUTRAL = "neutral"
@@ -145,25 +146,36 @@ def choose_custom(
 
 
 class PendingEmotion:
-    """One emotion waiting for the next utterance; stale after ttl_s seconds."""
+    """One emotion, and the face changes for its reply, waiting for the next utterance.
+
+    Both go stale after ttl_s seconds and are used up together.
+    """
 
     def __init__(self, ttl_s: float, clock: Callable[[], float] = time.monotonic) -> None:
         self._ttl_s = ttl_s
         self._clock = clock
         self._lock = threading.Lock()
         self._name: str | None = None
+        self._faces: tuple[FaceChange, ...] = ()
         self._set_at = 0.0
 
-    def set(self, name: str) -> None:
+    def set(self, name: str, faces: tuple[FaceChange, ...] = ()) -> None:
         with self._lock:
             self._name = name
+            self._faces = faces
             self._set_at = self._clock()
 
     def take(self) -> str | None:
+        return self.take_all()[0]
+
+    def take_all(self) -> tuple[str | None, tuple[FaceChange, ...]]:
+        """The fresh emotion and its face changes, (None, ()) if none; clears both."""
         with self._lock:
             name = self._fresh()
+            faces = self._faces if name is not None else ()
             self._name = None
-            return name
+            self._faces = ()
+            return name, faces
 
     def peek(self) -> str | None:
         with self._lock:
@@ -336,24 +348,44 @@ class EmotionController:
     def pending_name(self) -> str | None:
         return self._pending.peek()
 
-    def set_pending(self, name: str | None) -> str:
+    def set_pending(self, name: str | None, faces: tuple[FaceChange, ...] = ()) -> str:
         label = resolve_label(name, self._labels)
-        self._pending.set(label)
+        self._pending.set(label, faces)
         return label
 
     def emotion_for_upload(self, field: str | None) -> str:
         """Label to tag an utterance with; neutral unless its set is ready right now."""
+        return self.upload_tags(field)[0]
+
+    def upload_tags(self, field: str | None) -> tuple[str, tuple[FaceChange, ...]]:
+        """(label, pending face changes) for an utterance; uses up what /set_emotion left.
+
+        The label is neutral unless its set is ready right now. The request's own emotion
+        field wins over the pending one; whether its own faces win is the caller's decision.
+        """
         if self._store is None:
-            return NEUTRAL
+            return NEUTRAL, ()
         # Always consume pending so a stale one cannot leak into a later upload.
-        pending = self._pending.take()
+        pending, faces = self._pending.take_all()
         requested = field if field and field.strip() else pending
         label = resolve_label(requested, self._labels)
-        set_id = self._config.emotions.get(label)
-        if set_id is None:
+        return (self.face_label(label) or NEUTRAL), faces
+
+    def face_label(self, name: str) -> str | None:
+        """name when it is a label whose set can show now, else None; starts a lazy load.
+
+        Neutral can always show. Unlike resolve_label, a name that is not a label is not
+        warned about: the caller decides what to do about it.
+        """
+        if name == NEUTRAL:
             return NEUTRAL
+        if self._store is None or name not in self._labels:
+            return None
+        set_id = self._config.emotions.get(name)
+        if set_id is None:
+            return None
         ready = self._store.get(set_id, self._neutral, lazy=not self._config.preload)
-        return label if self._usable(set_id, ready) else NEUTRAL
+        return name if self._usable(set_id, ready) else None
 
     def frame_set(self, name: str | None) -> FrameSet:
         """Ready frame set for name, or the neutral set; never starts a load."""

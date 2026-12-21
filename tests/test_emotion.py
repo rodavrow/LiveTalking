@@ -14,6 +14,7 @@ from avatars.emotion import (
     read_avatar_config,
     resolve_label,
 )
+from avatars.face_timeline import FaceChange
 from utils.logger import logger
 
 LABELS = ("neutral", "happy", "sad")
@@ -145,6 +146,22 @@ class PendingEmotionTests(unittest.TestCase):
         self.assertEqual(self.pending.peek(), "happy")
         self.clock.now = 30.1
         self.assertIsNone(self.pending.peek())
+
+    def test_take_all_gives_the_faces_with_the_emotion_and_clears_both(self):
+        faces = (FaceChange("sad", at_s=1.0),)
+        self.pending.set("happy", faces)
+        self.assertEqual(self.pending.take_all(), ("happy", faces))
+        self.assertEqual(self.pending.take_all(), (None, ()))
+
+    def test_faces_go_stale_with_the_emotion(self):
+        self.pending.set("happy", (FaceChange("sad", at_s=1.0),))
+        self.clock.now = 30.1
+        self.assertEqual(self.pending.take_all(), (None, ()))
+
+    def test_a_new_set_without_faces_drops_the_old_faces(self):
+        self.pending.set("happy", (FaceChange("sad", at_s=1.0),))
+        self.pending.set("sad")
+        self.assertEqual(self.pending.take_all(), ("sad", ()))
 
 
 class ChooseCustomTests(unittest.TestCase):
