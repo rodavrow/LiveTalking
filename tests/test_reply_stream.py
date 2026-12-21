@@ -194,6 +194,14 @@ class ReplyFeederStatsTest(unittest.TestCase):
         self.assertAlmostEqual(feeder.first_chunk_s, 0.1)
         self.assertAlmostEqual(feeder.released_s, 0.3)
 
+    def test_received_frames_counts_whole_frames_fed_or_held_back(self):
+        sink = FakeSink()
+        feeder = make_feeder(sink, prebuffer_frames=3)
+        feeder.feed(frame_bytes(1) * 2 + b"\x00\x00")  # a partial frame is not counted
+        self.assertEqual(feeder.received_frames, 2)
+        feeder.feed(frame_bytes(1) * 3)
+        self.assertEqual((len(sink.frames), feeder.received_frames), (4, 5))
+
     def test_short_reply_records_release_at_end(self):
         feeder = make_feeder(FakeSink(), prebuffer_frames=10)
         feeder.feed(frame_bytes(1))

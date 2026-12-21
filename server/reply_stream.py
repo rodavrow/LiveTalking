@@ -103,6 +103,11 @@ class ReplyFeeder:
     def fed_frames(self) -> int:
         return self._fed_frames
 
+    @property
+    def received_frames(self) -> int:
+        """Whole frames received so far, fed or still held back."""
+        return self._fed_frames + len(self._pending)
+
     def feed(self, data: bytes) -> None:
         if self._ended:
             return
